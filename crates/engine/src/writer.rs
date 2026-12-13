@@ -109,7 +109,8 @@ impl Staged {
     }
 
     /// Applies the overlay: removes replaced and deleted features from the tree and inserts the
-    /// new ones in one batch, while the id index is updated shard by shard in parallel.
+    /// new ones in one batch, while the id index is updated shard by shard in parallel (for
+    /// large overlays; small ones are applied in place).
     fn flush(self) -> (Arc<Collection>, CollectionState) {
         let Staged { collection, mut state, overlay } = self;
         let mut removes: Vec<crate::FeatureRef> = Vec::new();
@@ -125,19 +126,27 @@ impl Staged {
             changes.push((id, new));
         }
         let CollectionState { tree, by_id, .. } = &mut state;
-        rayon::join(
-            || {
-                for old in &removes {
-                    let removed = tree.remove(&old.bbox, |x| Arc::ptr_eq(x, old));
-                    assert!(removed.is_some(), "index out of sync: {} missing from the R-tree", old.id);
-                }
-                tree.insert_batch(inserts);
-            },
-            || by_id.apply(changes),
-        );
+        let update_tree = || {
+            for old in &removes {
+                let removed = tree.remove(&old.bbox, |x| Arc::ptr_eq(x, old));
+                assert!(removed.is_some(), "index out of sync: {} missing from the R-tree", old.id);
+            }
+            tree.insert_batch(inserts);
+        };
+        if changes.len() < INLINE_OPS {
+            update_tree();
+            by_id.apply(changes);
+        } else {
+            rayon::join(update_tree, || by_id.apply(changes));
+        }
         (collection, state)
     }
 }
+
+/// Groups and flushes smaller than this many operations stay on the writer's own thread. Handing
+/// a few changes to another thread costs more than it saves, and while reads keep every core busy
+/// that thread can wait milliseconds to be scheduled, which a lone write would pay in latency.
+const INLINE_OPS: usize = 256;
 
 type Staging = HashMap<Arc<str>, Staged>;
 
@@ -350,8 +359,9 @@ impl<S: Storage> Writer<S> {
                 histogram!("sdb_commit_rows").record(current.batch.len() as f64);
                 r
             };
-            // The next group is applied on a blocking-pool thread, so this thread keeps driving
-            // the commit's I/O instead of waiting for the apply to finish.
+            // A large next group is applied on a blocking-pool thread, so this thread keeps
+            // driving the commit's I/O instead of waiting for the apply to finish. A small one
+            // takes microseconds and is applied here.
             let next = async {
                 let mut group = Vec::new();
                 if pending.is_none() {
@@ -359,6 +369,9 @@ impl<S: Storage> Writer<S> {
                 }
                 if group.is_empty() {
                     return None;
+                }
+                if group.iter().map(op_count).sum::<usize>() < INLINE_OPS {
+                    return Some(prepare(&catalog, Some(&current.working), group));
                 }
                 let (catalog, base) = (Arc::clone(&catalog), current.working.clone());
                 match tokio::task::spawn_blocking(move || prepare(&catalog, Some(&base), group)).await {
