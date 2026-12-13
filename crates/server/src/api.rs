@@ -15,8 +15,8 @@ use axum::{Json, Router};
 use metrics_exporter_prometheus::PrometheusHandle;
 use rayon::prelude::*;
 use sdb_engine::{
-    CollectionMeta, Engine, Filter, NewFeature, OpResult, OpStatus, Precondition, Query, QueryResult,
-    Spatial, Status, WriteOp,
+    CollectionMeta, Engine, Filter, NewFeature, OpResult, OpStatus, Precondition, Query, QueryResult, Spatial, Status,
+    WriteOp,
 };
 use sdb_geom::predicate::{Predicate, QueryGeometry};
 use sdb_geom::{Geometry, Rect, geojson};
@@ -188,7 +188,11 @@ fn geojson_response(status: StatusCode, body: Vec<u8>) -> Response {
     resp
 }
 
-async fn get_item(State(s): State<AppState>, Path((name, id)): Path<(String, String)>, headers: HeaderMap) -> ApiResult<Response> {
+async fn get_item(
+    State(s): State<AppState>,
+    Path((name, id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
     let found = s
         .engine
         .with_snapshot(&name, |snap| {
@@ -226,8 +230,12 @@ fn new_feature(s: &AppState, m: &CollectionMeta, body: &[u8], path_id: Option<&s
     check_id(&s.cfg, &id)?;
     let issues = s.engine.validate(&parsed.geometry, Some(m));
     if !issues.is_empty() {
-        return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_geometry", "the geometry failed validation")
-            .with(json!({ "id": id, "issues": issues })));
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_geometry",
+            "the geometry failed validation",
+        )
+        .with(json!({ "id": id, "issues": issues })));
     }
     NewFeature::new(id, parsed.geometry, parsed.properties)
         .ok_or_else(|| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_geometry", "empty geometry"))
@@ -237,10 +245,13 @@ fn op_status_error(r: &OpResult) -> ApiError {
     let body = json!({ "result": r });
     match r.status {
         OpStatus::PreconditionFailed | OpStatus::AlreadyExists => {
-            ApiError::new(StatusCode::PRECONDITION_FAILED, "precondition_failed", "the precondition did not hold").with(body)
+            ApiError::new(StatusCode::PRECONDITION_FAILED, "precondition_failed", "the precondition did not hold")
+                .with(body)
         }
         OpStatus::NotFound => ApiError::not_found(format!("feature {:?} not found", r.id)).with(body),
-        OpStatus::CollectionNotFound => ApiError::new(StatusCode::NOT_FOUND, "collection_not_found", "collection not found"),
+        OpStatus::CollectionNotFound => {
+            ApiError::new(StatusCode::NOT_FOUND, "collection_not_found", "collection not found")
+        }
         _ => ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "unexpected result"),
     }
 }
@@ -258,8 +269,12 @@ async fn put_item(
     let r = s.engine.write(vec![op], false).await?.pop().ok_or_else(|| ApiError::bad_request("empty write"))?;
     // If-Match on a missing feature is a failed precondition, not a 404.
     if r.status == OpStatus::NotFound && matches!(precondition, Precondition::IfMatch(_) | Precondition::IfExists) {
-        return Err(ApiError::new(StatusCode::PRECONDITION_FAILED, "precondition_failed", "the feature does not exist")
-            .with(json!({ "result": r })));
+        return Err(ApiError::new(
+            StatusCode::PRECONDITION_FAILED,
+            "precondition_failed",
+            "the feature does not exist",
+        )
+        .with(json!({ "result": r })));
     }
     let code = match r.status {
         OpStatus::Created => StatusCode::CREATED,
@@ -336,13 +351,17 @@ async fn bulk_upsert(
             .map(|(i, f)| {
                 let id = f.id.unwrap_or_else(|| format!("{:032x}", rand::random::<u128>()));
                 if check_id(&state.cfg, &id).is_err() {
-                    return Err((i, json!({ "index": i, "id": id, "issues": [{"code": "invalid_id", "message": "bad id"}] })));
+                    return Err((
+                        i,
+                        json!({ "index": i, "id": id, "issues": [{"code": "invalid_id", "message": "bad id"}] }),
+                    ));
                 }
                 let issues = state.engine.validate(&f.geometry, Some(&meta2));
                 if !issues.is_empty() {
                     return Err((i, json!({ "index": i, "id": id, "issues": issues })));
                 }
-                NewFeature::new(id, f.geometry, f.properties).ok_or((i, json!({ "index": i, "issues": "empty geometry" })))
+                NewFeature::new(id, f.geometry, f.properties)
+                    .ok_or((i, json!({ "index": i, "issues": "empty geometry" })))
             })
             .collect();
         let mut ok = Vec::with_capacity(results.len());
@@ -355,8 +374,12 @@ async fn bulk_upsert(
             }
         }
         if !bad.is_empty() {
-            return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_geometry", "some features failed validation; nothing was written")
-                .with(json!({ "errors": bad })));
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_geometry",
+                "some features failed validation; nothing was written",
+            )
+            .with(json!({ "errors": bad })));
         }
         Ok(ok)
     })
@@ -405,7 +428,9 @@ fn limit(cfg: &ApiConfig, requested: Option<usize>, output: Output) -> ApiResult
         (None, _) => Ok(cfg.default_limit),
         (Some(0), _) => Err(ApiError::bad_request("limit must be positive")),
         (Some(n), Output::Count) => Ok(n),
-        (Some(n), _) if n > cfg.max_limit => Err(ApiError::bad_request(format!("limit may not exceed {}", cfg.max_limit))),
+        (Some(n), _) if n > cfg.max_limit => {
+            Err(ApiError::bad_request(format!("limit may not exceed {}", cfg.max_limit)))
+        }
         (Some(n), _) => Ok(n),
     }
 }
@@ -415,11 +440,16 @@ fn parse_filter(v: Option<&Value>) -> ApiResult<Option<Filter>> {
 }
 
 fn parse_query_geometry(s: &AppState, raw: &RawValue) -> ApiResult<Geometry> {
-    let g = geojson::parse_geometry(raw.get().as_bytes()).map_err(|e| ApiError::bad_request(format!("geometry: {}", e.0)))?;
+    let g = geojson::parse_geometry(raw.get().as_bytes())
+        .map_err(|e| ApiError::bad_request(format!("geometry: {}", e.0)))?;
     let issues = s.engine.validate(&g, None);
     if !issues.is_empty() {
-        return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_geometry", "the query geometry failed validation")
-            .with(json!({ "issues": issues })));
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_geometry",
+            "the query geometry failed validation",
+        )
+        .with(json!({ "issues": issues })));
     }
     Ok(g)
 }
@@ -540,10 +570,18 @@ fn parse_numbers<const N: usize>(what: &str, s: &str) -> ApiResult<[f64; N]> {
 
 fn bbox_rect(b: [f64; 4]) -> ApiResult<Rect> {
     let r = Rect::new(b[0], b[1], b[2], b[3]);
-    if r.is_valid() { Ok(r) } else { Err(ApiError::bad_request("bbox must be [min_x, min_y, max_x, max_y] with min <= max")) }
+    if r.is_valid() {
+        Ok(r)
+    } else {
+        Err(ApiError::bad_request("bbox must be [min_x, min_y, max_x, max_y] with min <= max"))
+    }
 }
 
-async fn items(State(s): State<AppState>, Path(name): Path<String>, QueryParams(p): QueryParams<ItemsParams>) -> ApiResult<Response> {
+async fn items(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    QueryParams(p): QueryParams<ItemsParams>,
+) -> ApiResult<Response> {
     let filter = match &p.filter {
         Some(f) => {
             let v: Value = serde_json::from_str(f).map_err(|e| ApiError::bad_request(format!("filter: {e}")))?;
@@ -570,14 +608,25 @@ struct NearestParams {
     output: Output,
 }
 
-async fn nearest(State(s): State<AppState>, Path(name): Path<String>, QueryParams(p): QueryParams<NearestParams>) -> ApiResult<Response> {
+async fn nearest(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    QueryParams(p): QueryParams<NearestParams>,
+) -> ApiResult<Response> {
     let [x, y] = parse_numbers::<2>("point", &p.point)?;
     let filter = match &p.filter {
-        Some(f) => parse_filter(Some(&serde_json::from_str(f).map_err(|e| ApiError::bad_request(format!("filter: {e}")))?))?,
+        Some(f) => {
+            parse_filter(Some(&serde_json::from_str(f).map_err(|e| ApiError::bad_request(format!("filter: {e}")))?))?
+        }
         None => None,
     };
     let k = limit(&s.cfg, Some(p.k.unwrap_or(10)), Output::Features)?;
-    let q = Query { spatial: Spatial::Nearest { x, y, k, max_distance: p.max_distance }, filter, limit: k, count_only: false };
+    let q = Query {
+        spatial: Spatial::Nearest { x, y, k, max_distance: p.max_distance },
+        filter,
+        limit: k,
+        count_only: false,
+    };
     run(&s, &name, q, p.output).await
 }
 
@@ -612,7 +661,8 @@ struct SearchBody {
 }
 
 async fn search(State(s): State<AppState>, Path(name): Path<String>, body: Bytes) -> ApiResult<Response> {
-    let b: SearchBody = serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(format!("invalid search: {e}")))?;
+    let b: SearchBody =
+        serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(format!("invalid search: {e}")))?;
     let specified = [b.bbox.is_some(), b.geometry.is_some(), b.nearest.is_some(), b.within_distance.is_some()];
     if specified.iter().filter(|x| **x).count() > 1 {
         return Err(ApiError::bad_request("use at most one of bbox, geometry, nearest, within_distance"));
@@ -679,9 +729,14 @@ struct CollectionValidate {
     exclude: Option<String>,
 }
 
-async fn validate_in_collection(State(s): State<AppState>, Path(name): Path<String>, body: Bytes) -> ApiResult<Json<Value>> {
+async fn validate_in_collection(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
     let m = meta(&s, &name)?;
-    let req: CollectionValidate = serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(format!("invalid body: {e}")))?;
+    let req: CollectionValidate =
+        serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(format!("invalid body: {e}")))?;
     let g = geojson::parse_geometry(req.geometry.get().as_bytes()).map_err(|e| ApiError::bad_request(e.0))?;
     let issues = s.engine.validate(&g, Some(&m));
     let mut out = describe(&g, &issues);
@@ -700,7 +755,12 @@ async fn validate_in_collection(State(s): State<AppState>, Path(name): Path<Stri
         let intersects = QueryGeometry::new(g.clone(), Predicate::Intersects)?;
         let touches = QueryGeometry::new(g, Predicate::Touches)?;
         let mut ids = Vec::new();
-        let q = Query { spatial: Spatial::BBox { rect: intersects.bbox(), exact: false }, filter: None, limit: usize::MAX, count_only: false };
+        let q = Query {
+            spatial: Spatial::BBox { rect: intersects.bbox(), exact: false },
+            filter: None,
+            limit: usize::MAX,
+            count_only: false,
+        };
         for h in snap.query(&q, usize::MAX).hits {
             let f = &h.feature;
             if exclude.as_deref() == Some(&*f.id) {

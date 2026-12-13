@@ -1,0 +1,50 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: sdb
+          POSTGRES_PASSWORD: sdb
+          POSTGRES_DB: sdb
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U sdb" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SDB_TEST_DATABASE_URL: postgres://sdb:sdb@localhost:5432/sdb
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked
+      - name: Tests (unit, property, API, Postgres)
+        run: cargo test --workspace --locked
+      - name: Property tests, extended
+        run: PROPTEST_CASES=4096 cargo test --release -p sdb-rtree -p sdb-geom --locked
+
+  smoke:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image and start the stack
+        run: docker compose -f deploy/docker-compose.yml up -d --build --wait
+      - name: Smoke test the API
+        run: scripts/smoke.sh http://127.0.0.1:8080
+      - name: Logs
+        if: always()
+        run: docker compose -f deploy/docker-compose.yml logs sdbd | tail -50

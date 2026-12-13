@@ -48,9 +48,13 @@ fn check_nearest<const M: usize>(tree: &RTree<u32, M>, model: &[(Rect, u32)], x:
     let incremental: Vec<f64> = tree.nearest(x, y).take(k).map(|(d, _, _)| d).collect();
     assert_eq!(got, incremental, "bounded and incremental kNN disagree");
     // Filtered: only even ids count towards k.
-    let filtered: Vec<f64> =
-        tree.nearest_k_by(x, y, k, f64::INFINITY, |r, &id| (id % 2 == 0).then(|| r.min_dist2(x, y))).into_iter().map(|(d, _, _)| d).collect();
-    let mut want_filtered: Vec<f64> = model.iter().filter(|(_, id)| id % 2 == 0).map(|(r, _)| r.min_dist2(x, y)).collect();
+    let filtered: Vec<f64> = tree
+        .nearest_k_by(x, y, k, f64::INFINITY, |r, &id| (id % 2 == 0).then(|| r.min_dist2(x, y)))
+        .into_iter()
+        .map(|(d, _, _)| d)
+        .collect();
+    let mut want_filtered: Vec<f64> =
+        model.iter().filter(|(_, id)| id % 2 == 0).map(|(r, _)| r.min_dist2(x, y)).collect();
     want_filtered.sort_by(f64::total_cmp);
     want_filtered.truncate(k);
     assert_eq!(filtered, want_filtered, "filtered kNN");
@@ -163,16 +167,15 @@ fn nearest_by_refines_with_exact_distance() {
 fn nearest_respects_max_distance() {
     let items: Vec<(Rect, u32)> = (0..100u32).map(|i| (Rect::point(i as f64, 0.0), i)).collect();
     let tree: RTree<u32> = RTree::bulk_load(items);
-    let within: Vec<u32> = tree
-        .nearest_by(0.0, 0.0, 10.0, |r: &Rect, _: &u32| r.min_dist2(0.0, 0.0))
-        .map(|(_, _, &id)| id)
-        .collect();
+    let within: Vec<u32> =
+        tree.nearest_by(0.0, 0.0, 10.0, |r: &Rect, _: &u32| r.min_dist2(0.0, 0.0)).map(|(_, _, &id)| id).collect();
     assert_eq!(within, (0..=10).collect::<Vec<_>>());
 }
 
 #[test]
 fn search_stops_on_break() {
-    let items: Vec<(Rect, u32)> = (0..10_000u32).map(|i| (Rect::point((i % 100) as f64, (i / 100) as f64), i)).collect();
+    let items: Vec<(Rect, u32)> =
+        (0..10_000u32).map(|i| (Rect::point((i % 100) as f64, (i / 100) as f64), i)).collect();
     let tree: RTree<u32> = RTree::bulk_load(items);
     let mut seen = 0;
     let flow = tree.search(&Rect::new(0.0, 0.0, 100.0, 100.0), |_, _| {

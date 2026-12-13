@@ -57,7 +57,10 @@ pub struct QueryGeometry {
 
 impl std::fmt::Debug for QueryGeometry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("QueryGeometry").field("type", &crate::type_name(&self.geometry)).field("bbox", &self.bbox).finish()
+        f.debug_struct("QueryGeometry")
+            .field("type", &crate::type_name(&self.geometry))
+            .field("bbox", &self.bbox)
+            .finish()
     }
 }
 
@@ -180,6 +183,9 @@ mod tests {
         assert_eq!(point_distance(3.0, 4.0, &g(r#"{"type":"Point","coordinates":[0,0]}"#)), 5.0);
         assert_eq!(distance(&sq, &g(HALF)), 0.0);
         assert!(intersects_rect(&sq, &Rect::new(9.0, 9.0, 12.0, 12.0)));
-        assert!(!intersects_rect(&g(r#"{"type":"LineString","coordinates":[[0,0],[10,10]]}"#), &Rect::new(6.0, 0.0, 10.0, 3.0)));
+        assert!(!intersects_rect(
+            &g(r#"{"type":"LineString","coordinates":[[0,0],[10,10]]}"#),
+            &Rect::new(6.0, 0.0, 10.0, 3.0)
+        ));
     }
 }

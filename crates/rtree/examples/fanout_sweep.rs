@@ -17,7 +17,10 @@ fn main() {
     let side = extent * (10.0 / n as f64).sqrt();
     let probes: Vec<(f64, f64)> =
         (0..20_000).map(|_| (rng.random_range(0.0..extent), rng.random_range(0.0..extent))).collect();
-    println!("{:>4} {:>10} {:>10} {:>10} {:>10} {:>10} {:>7}", "M", "load_ms", "window_ns", "knn10_ns", "knn10b_ns", "insert_ns", "height");
+    println!(
+        "{:>4} {:>10} {:>10} {:>10} {:>10} {:>10} {:>7}",
+        "M", "load_ms", "window_ns", "knn10_ns", "knn10b_ns", "insert_ns", "height"
+    );
     macro_rules! sweep { ($($m:literal),*) => { $( run::<$m>(&items, &probes, side); )* } }
     sweep!(6, 8, 12, 16, 24, 32, 48);
     run_rstar(&items, &probes, side);
@@ -46,7 +49,13 @@ fn run_rstar(items: &[(Rect, u32)], probes: &[(f64, f64)], side: f64) {
         t.insert(GeomWithData::new([x, y], j as u32));
     }
     let ins = t0.elapsed().as_nanos() as f64 / probes.len() as f64;
-    println!("{:>4} {:>10.1} {win:>10.0} {knn:>10.0} {:>10} {ins:>10.0} {:>7}", "rs*", load.as_secs_f64() * 1e3, "-", "-");
+    println!(
+        "{:>4} {:>10.1} {win:>10.0} {knn:>10.0} {:>10} {ins:>10.0} {:>7}",
+        "rs*",
+        load.as_secs_f64() * 1e3,
+        "-",
+        "-"
+    );
     black_box(hits);
 }
 
@@ -81,7 +90,11 @@ fn run<const M: usize>(items: &[(Rect, u32)], probes: &[(f64, f64)], side: f64) 
             t.insert(Rect::point(x, y), j as u32);
         }
         let ins = t0.elapsed().as_nanos() as f64 / probes.len() as f64;
-        println!("{m:>4} {:>10.1} {win:>10.0} {knn:>10.0} {knn_k:>10.0} {ins:>10.0} {:>7}", load.as_secs_f64() * 1e3, tree.height());
+        println!(
+            "{m:>4} {:>10.1} {win:>10.0} {knn:>10.0} {knn_k:>10.0} {ins:>10.0} {:>7}",
+            load.as_secs_f64() * 1e3,
+            tree.height()
+        );
         black_box(hits);
     }
 }

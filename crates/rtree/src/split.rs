@@ -102,10 +102,8 @@ mod tests {
             .chain((0..7).map(|i| Rect::point(100.0 + i as f64 * 0.1, 0.0)))
             .collect();
         let second = split(&mut v, |r| *r, 4);
-        let (a, b) = (
-            v.iter().fold(Rect::EMPTY, |acc, r| acc.union(r)),
-            second.iter().fold(Rect::EMPTY, |acc, r| acc.union(r)),
-        );
+        let (a, b) =
+            (v.iter().fold(Rect::EMPTY, |acc, r| acc.union(r)), second.iter().fold(Rect::EMPTY, |acc, r| acc.union(r)));
         assert!(!a.intersects(&b));
         assert_eq!(v.len() + second.len(), 13);
         assert!(v.len() >= 4 && second.len() >= 4);

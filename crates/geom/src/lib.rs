@@ -15,8 +15,10 @@ pub mod predicate;
 pub mod validate;
 pub mod wkb;
 
-pub use geo::{Coord, Geometry, GeometryCollection, LineString, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon};
 use geo::{BoundingRect, CoordsIter};
+pub use geo::{
+    Coord, Geometry, GeometryCollection, LineString, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon,
+};
 pub use sdb_rtree::Rect;
 
 /// Bounding rectangle of a geometry, `None` for empty geometries.

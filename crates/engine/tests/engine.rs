@@ -84,11 +84,20 @@ async fn crud_versions_and_preconditions() {
         precondition: Precondition::IfAbsent,
     };
     assert_eq!(e.write(vec![create_only], false).await.unwrap()[0].status, OpStatus::AlreadyExists);
-    assert_eq!(e.write(vec![delete("roads", "a", Precondition::IfMatch(9))], false).await.unwrap()[0].status, OpStatus::PreconditionFailed);
+    assert_eq!(
+        e.write(vec![delete("roads", "a", Precondition::IfMatch(9))], false).await.unwrap()[0].status,
+        OpStatus::PreconditionFailed
+    );
     let r = e.write(vec![delete("roads", "a", Precondition::IfMatch(2))], false).await.unwrap();
     assert_eq!((r[0].status, r[0].version), (OpStatus::Deleted, Some(3)));
-    assert_eq!(e.write(vec![delete("roads", "a", Precondition::None)], false).await.unwrap()[0].status, OpStatus::NotFound);
-    assert_eq!(e.write(vec![upsert("nope", "x", point(0.0, 0.0), None)], false).await.unwrap()[0].status, OpStatus::CollectionNotFound);
+    assert_eq!(
+        e.write(vec![delete("roads", "a", Precondition::None)], false).await.unwrap()[0].status,
+        OpStatus::NotFound
+    );
+    assert_eq!(
+        e.write(vec![upsert("nope", "x", point(0.0, 0.0), None)], false).await.unwrap()[0].status,
+        OpStatus::CollectionNotFound
+    );
 
     // A held snapshot is immune to later writes.
     assert_eq!(snap.len(), 1);
@@ -127,7 +136,8 @@ async fn recovery_restores_state_and_version_counters() {
     {
         let e = engine(storage.clone()).await;
         e.create_collection("pts", Some([0.0, 0.0, 100.0, 100.0])).await.unwrap();
-        let ops: Vec<WriteOp> = (0..500).map(|i| upsert("pts", &format!("p{i}"), point(i as f64 / 5.0, 1.0), None)).collect();
+        let ops: Vec<WriteOp> =
+            (0..500).map(|i| upsert("pts", &format!("p{i}"), point(i as f64 / 5.0, 1.0), None)).collect();
         e.write(ops, false).await.unwrap();
         e.write(vec![delete("pts", "p499", Precondition::None)], false).await.unwrap();
         e.shutdown().await;
@@ -157,7 +167,10 @@ async fn storage_failure_stops_the_writer() {
     while !matches!(*status.borrow_and_update(), Status::Failed(_)) {
         status.changed().await.unwrap();
     }
-    assert!(matches!(e.write(vec![upsert("c", "y", point(0.0, 0.0), None)], false).await, Err(EngineError::Unavailable(_))));
+    assert!(matches!(
+        e.write(vec![upsert("c", "y", point(0.0, 0.0), None)], false).await,
+        Err(EngineError::Unavailable(_))
+    ));
 }
 
 #[tokio::test]
@@ -193,7 +206,10 @@ async fn queries_filters_and_limits() {
 
     // Within: points strictly inside the square (boundary points are not "within").
     let qg = QueryGeometry::new(square(4.5, -1.0, 3.0), Predicate::Within).unwrap();
-    assert_eq!(ids(&e, "c", &query(Spatial::Relate { query: Box::new(qg), predicate: Predicate::Within })), ["p5", "p6", "p7"]);
+    assert_eq!(
+        ids(&e, "c", &query(Spatial::Relate { query: Box::new(qg), predicate: Predicate::Within })),
+        ["p5", "p6", "p7"]
+    );
     // Contains: which features contain the point?
     let qg = QueryGeometry::new(point(12.0, 1.0), Predicate::Contains).unwrap();
     assert_eq!(ids(&e, "c", &query(Spatial::Relate { query: Box::new(qg), predicate: Predicate::Contains })), ["sq"]);

@@ -41,15 +41,20 @@ impl From<EngineError> for ApiError {
     fn from(e: EngineError) -> Self {
         let detail = e.to_string();
         match e {
-            EngineError::NotReady => ApiError { retry_after: Some(1), ..Self::new(StatusCode::SERVICE_UNAVAILABLE, "not_ready", detail) },
+            EngineError::NotReady => {
+                ApiError { retry_after: Some(1), ..Self::new(StatusCode::SERVICE_UNAVAILABLE, "not_ready", detail) }
+            }
             EngineError::CollectionNotFound(_) => Self::new(StatusCode::NOT_FOUND, "collection_not_found", detail),
             EngineError::CollectionExists(_) => Self::new(StatusCode::CONFLICT, "collection_exists", detail),
             EngineError::InvalidName(_) => Self::new(StatusCode::BAD_REQUEST, "invalid_name", detail),
-            EngineError::Overloaded => ApiError { retry_after: Some(1), ..Self::new(StatusCode::SERVICE_UNAVAILABLE, "overloaded", detail) },
-            EngineError::Unavailable(_) => ApiError { retry_after: Some(5), ..Self::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", detail) },
-            EngineError::AtomicRollback { index, result } => {
-                Self::new(StatusCode::CONFLICT, "atomic_rollback", detail).with(json!({"index": index, "result": result}))
+            EngineError::Overloaded => {
+                ApiError { retry_after: Some(1), ..Self::new(StatusCode::SERVICE_UNAVAILABLE, "overloaded", detail) }
             }
+            EngineError::Unavailable(_) => {
+                ApiError { retry_after: Some(5), ..Self::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", detail) }
+            }
+            EngineError::AtomicRollback { index, result } => Self::new(StatusCode::CONFLICT, "atomic_rollback", detail)
+                .with(json!({"index": index, "result": result})),
         }
     }
 }

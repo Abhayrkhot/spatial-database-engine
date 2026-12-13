@@ -134,7 +134,9 @@ fn eval(c: &Cond, v: Option<&Value>) -> bool {
         Cond::Ne(x) => !v.is_some_and(|v| json_eq(v, x)),
         Cond::In(xs) => v.is_some_and(|v| xs.iter().any(|x| json_eq(v, x))),
         Cond::Nin(xs) => !v.is_some_and(|v| xs.iter().any(|x| json_eq(v, x))),
-        Cond::Cmp(dir, inclusive, x) => v.and_then(|v| json_cmp(v, x)).is_some_and(|o| o == *dir || (*inclusive && o == Ordering::Equal)),
+        Cond::Cmp(dir, inclusive, x) => {
+            v.and_then(|v| json_cmp(v, x)).is_some_and(|o| o == *dir || (*inclusive && o == Ordering::Equal))
+        }
     }
 }
 

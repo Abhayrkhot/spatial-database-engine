@@ -106,9 +106,7 @@ impl PgStorage {
             .map_err(|e| other("writer lock", e))?
             .get(0);
         if !locked {
-            return Err(StorageError::Other(
-                "another engine process holds the writer lock on this database".into(),
-            ));
+            return Err(StorageError::Other("another engine process holds the writer lock on this database".into()));
         }
         migrate(&mut client).await?;
         let upsert = client
@@ -180,7 +178,8 @@ struct Slice {
 /// Streams one slice with binary COPY and decodes its rows. Runs on its own thread with its
 /// own connection and runtime, so decoding uses every core.
 fn read_slice(url: &str, slice: &Slice) -> Result<Vec<FeatureRef>, StorageError> {
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| other("load runtime", e))?;
+    let rt =
+        tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| other("load runtime", e))?;
     rt.block_on(async {
         let (client, _lost) = connect_client(url).await?;
         let range = match slice.pages {
@@ -253,7 +252,8 @@ impl Storage for PgStorage {
             let pages: i64 = row.get(5);
             // reltuples is -1 until the first VACUUM/ANALYZE; fall back to the page count.
             let tuples: i64 = row.get(6);
-            let parts = if tuples < 0 { streams } else { (tuples / self.options.min_rows_per_stream).clamp(1, streams) };
+            let parts =
+                if tuples < 0 { streams } else { (tuples / self.options.min_rows_per_stream).clamp(1, streams) };
             let parts = parts.min(pages.max(1));
             let step = (pages / parts).max(1);
             let mut lo = 0;
@@ -317,7 +317,11 @@ impl Storage for PgStorage {
             .collect())
     }
 
-    async fn create_collection(&mut self, name: &str, extent: Option<[f64; 4]>) -> Result<CollectionMeta, StorageError> {
+    async fn create_collection(
+        &mut self,
+        name: &str,
+        extent: Option<[f64; 4]>,
+    ) -> Result<CollectionMeta, StorageError> {
         let tx = self.client.transaction().await.map_err(|e| other("create collection", e))?;
         let exists = tx
             .query_opt("SELECT 1 FROM sdb_collections WHERE name = $1", &[&name])
@@ -355,7 +359,9 @@ impl Storage for PgStorage {
         tx.batch_execute(&format!("DROP TABLE IF EXISTS {}", partition(meta.id)))
             .await
             .map_err(|e| other("drop partition", e))?;
-        tx.execute("DELETE FROM sdb_collections WHERE id = $1", &[&id]).await.map_err(|e| other("drop collection", e))?;
+        tx.execute("DELETE FROM sdb_collections WHERE id = $1", &[&id])
+            .await
+            .map_err(|e| other("drop collection", e))?;
         tx.commit().await.map_err(|e| other("drop collection", e))
     }
 

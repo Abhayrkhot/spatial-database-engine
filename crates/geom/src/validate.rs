@@ -115,7 +115,13 @@ mod tests {
     fn accepts_valid_geometries() {
         let l = Limits::default();
         assert!(check(r#"{"type":"Point","coordinates":[1,2]}"#, &l).is_empty());
-        assert!(check(r#"{"type":"Polygon","coordinates":[[[0,0],[4,0],[4,4],[0,4],[0,0]],[[1,1],[2,1],[2,2],[1,1]]]}"#, &l).is_empty());
+        assert!(
+            check(
+                r#"{"type":"Polygon","coordinates":[[[0,0],[4,0],[4,4],[0,4],[0,0]],[[1,1],[2,1],[2,2],[1,1]]]}"#,
+                &l
+            )
+            .is_empty()
+        );
         assert!(check(r#"{"type":"LineString","coordinates":[[0,0],[1,1]]}"#, &l).is_empty());
     }
 
@@ -123,16 +129,25 @@ mod tests {
     fn reports_problems() {
         let l = Limits::default();
         // Bow-tie polygon: self-intersecting ring.
-        assert_eq!(check(r#"{"type":"Polygon","coordinates":[[[0,0],[2,2],[2,0],[0,2],[0,0]]]}"#, &l), ["invalid_geometry"]);
+        assert_eq!(
+            check(r#"{"type":"Polygon","coordinates":[[[0,0],[2,2],[2,0],[0,2],[0,0]]]}"#, &l),
+            ["invalid_geometry"]
+        );
         // Hole outside the shell.
-        assert!(check(r#"{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]],[[5,5],[6,5],[6,6],[5,5]]]}"#, &l).contains(&"invalid_geometry"));
+        assert!(
+            check(r#"{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]],[[5,5],[6,5],[6,6],[5,5]]]}"#, &l)
+                .contains(&"invalid_geometry")
+        );
         // Degenerate line.
         assert_eq!(check(r#"{"type":"LineString","coordinates":[[1,1],[1,1]]}"#, &l), ["invalid_geometry"]);
         assert_eq!(check(r#"{"type":"MultiPoint","coordinates":[]}"#, &l), ["empty"]);
         let inf = Geometry::Point(geo::Point::new(f64::INFINITY, 0.0));
         assert_eq!(validate(&inf, &l)[0].code, "non_finite_coordinate");
         let tight = Limits { max_coords: 3, ..Limits::default() };
-        assert_eq!(check(r#"{"type":"LineString","coordinates":[[0,0],[1,1],[2,2],[3,3]]}"#, &tight), ["too_many_coordinates"]);
+        assert_eq!(
+            check(r#"{"type":"LineString","coordinates":[[0,0],[1,1],[2,2],[3,3]]}"#, &tight),
+            ["too_many_coordinates"]
+        );
         let boxed = Limits { extent: Some(Rect::new(-180.0, -90.0, 180.0, 90.0)), ..Limits::default() };
         assert_eq!(check(r#"{"type":"Point","coordinates":[200,0]}"#, &boxed), ["outside_extent"]);
     }

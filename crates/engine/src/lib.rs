@@ -20,8 +20,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use sdb_geom::validate::{Issue, Limits};
 use sdb_geom::Geometry;
+use sdb_geom::validate::{Issue, Limits};
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot, watch};
 

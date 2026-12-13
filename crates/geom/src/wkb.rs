@@ -363,12 +363,14 @@ mod tests {
 
     fn arb_geometry() -> impl Strategy<Value = Geometry> {
         let line = prop::collection::vec(arb_coord(), 0..8).prop_map(LineString::new).boxed();
-        let poly = (line.clone(), prop::collection::vec(line.clone(), 0..3)).prop_map(|(e, i)| Polygon::new(e, i)).boxed();
+        let poly =
+            (line.clone(), prop::collection::vec(line.clone(), 0..3)).prop_map(|(e, i)| Polygon::new(e, i)).boxed();
         let leaf = prop_oneof![
             arb_coord().prop_map(|c| Geometry::Point(Point(c))),
             line.clone().prop_map(Geometry::LineString),
             poly.clone().prop_map(Geometry::Polygon),
-            prop::collection::vec(arb_coord(), 0..5).prop_map(|v| Geometry::MultiPoint(MultiPoint(v.into_iter().map(Point).collect()))),
+            prop::collection::vec(arb_coord(), 0..5)
+                .prop_map(|v| Geometry::MultiPoint(MultiPoint(v.into_iter().map(Point).collect()))),
             prop::collection::vec(line, 0..4).prop_map(|v| Geometry::MultiLineString(MultiLineString(v))),
             prop::collection::vec(poly, 0..3).prop_map(|v| Geometry::MultiPolygon(MultiPolygon(v))),
         ];
@@ -381,7 +383,9 @@ mod tests {
     fn same_bits(a: &Geometry, b: &Geometry) -> bool {
         use geo::CoordsIter;
         a.coords_count() == b.coords_count()
-            && a.coords_iter().zip(b.coords_iter()).all(|(p, q)| p.x.to_bits() == q.x.to_bits() && p.y.to_bits() == q.y.to_bits())
+            && a.coords_iter()
+                .zip(b.coords_iter())
+                .all(|(p, q)| p.x.to_bits() == q.x.to_bits() && p.y.to_bits() == q.y.to_bits())
     }
 
     proptest! {

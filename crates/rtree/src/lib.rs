@@ -141,7 +141,12 @@ impl<T, const M: usize> RTree<T, M> {
     }
 
     pub fn stats(&self) -> Stats {
-        fn walk<T, const M: usize>(n: &Node<T, M>, s: &mut Stats, leaf_entries: &mut usize, branch_entries: &mut usize) {
+        fn walk<T, const M: usize>(
+            n: &Node<T, M>,
+            s: &mut Stats,
+            leaf_entries: &mut usize,
+            branch_entries: &mut usize,
+        ) {
             match n {
                 Node::Leaf(es) => {
                     s.leaves += 1;
@@ -280,7 +285,11 @@ impl<T: Clone, const M: usize> RTree<T, M> {
 
 /// Appends `e` to a node's entries, splitting with the R* heuristic when the node is full.
 /// Returns the new sibling's entries after a split.
-fn push_or_split<E, const M: usize>(v: &mut ArrayVec<E, M>, e: E, rect_of: impl Fn(&E) -> Rect) -> Option<ArrayVec<E, M>> {
+fn push_or_split<E, const M: usize>(
+    v: &mut ArrayVec<E, M>,
+    e: E,
+    rect_of: impl Fn(&E) -> Rect,
+) -> Option<ArrayVec<E, M>> {
     if let Err(overflow) = v.try_push(e) {
         let min = if M * 2 / 5 < 2 { 2 } else { M * 2 / 5 };
         let mut all: Vec<E> = Vec::with_capacity(M + 1);
@@ -324,7 +333,12 @@ fn insert_rec<T: Clone, const M: usize>(
 }
 
 /// R* ChooseSubtree.
-fn choose_subtree<T, const M: usize>(cs: &[Child<T, M>], r: &Rect, children_are_leaves: bool, candidates: usize) -> usize {
+fn choose_subtree<T, const M: usize>(
+    cs: &[Child<T, M>],
+    r: &Rect,
+    children_are_leaves: bool,
+    candidates: usize,
+) -> usize {
     // A child that already covers `r` needs no enlargement and adds no overlap.
     let mut covering: Option<(f64, usize)> = None;
     for (i, c) in cs.iter().enumerate() {

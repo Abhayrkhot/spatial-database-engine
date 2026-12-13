@@ -195,7 +195,8 @@ impl CollectionState {
             Spatial::BBox { rect, exact } => {
                 let _ = self.tree.search(rect, |entry_rect, f| {
                     // A feature whose box lies inside the window certainly intersects it.
-                    let needs_refine = *exact && !rect.contains(entry_rect) && !matches!(f.geometry, Geometry::Point(_));
+                    let needs_refine =
+                        *exact && !rect.contains(entry_rect) && !matches!(f.geometry, Geometry::Point(_));
                     c.offer(f, None, |st| {
                         if needs_refine {
                             st.refined += 1;
@@ -338,7 +339,12 @@ impl<'q> Collector<'q> {
 
     /// Considers an index candidate: `exact` decides the spatial predicate, then the filter.
     #[inline]
-    fn offer(&mut self, f: &FeatureRef, distance: Option<f64>, exact: impl FnOnce(&mut QueryStats) -> bool) -> ControlFlow<()> {
+    fn offer(
+        &mut self,
+        f: &FeatureRef,
+        distance: Option<f64>,
+        exact: impl FnOnce(&mut QueryStats) -> bool,
+    ) -> ControlFlow<()> {
         self.stats.candidates += 1;
         if self.stats.candidates > self.max_scan {
             self.truncated = true;

@@ -13,12 +13,8 @@ pub struct Rect {
 
 impl Rect {
     /// The identity element for [`Rect::union`]: inverted infinite bounds.
-    pub const EMPTY: Rect = Rect {
-        min_x: f64::INFINITY,
-        min_y: f64::INFINITY,
-        max_x: f64::NEG_INFINITY,
-        max_y: f64::NEG_INFINITY,
-    };
+    pub const EMPTY: Rect =
+        Rect { min_x: f64::INFINITY, min_y: f64::INFINITY, max_x: f64::NEG_INFINITY, max_y: f64::NEG_INFINITY };
 
     #[inline]
     pub fn new(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Self {

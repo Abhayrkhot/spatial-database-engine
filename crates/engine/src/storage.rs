@@ -122,7 +122,11 @@ impl Storage for MemStorage {
         Ok(out)
     }
 
-    async fn create_collection(&mut self, name: &str, extent: Option<[f64; 4]>) -> Result<CollectionMeta, StorageError> {
+    async fn create_collection(
+        &mut self,
+        name: &str,
+        extent: Option<[f64; 4]>,
+    ) -> Result<CollectionMeta, StorageError> {
         let mut d = self.data();
         if d.collections.values().any(|(m, _)| &*m.name == name) {
             return Err(StorageError::AlreadyExists(name.to_owned()));

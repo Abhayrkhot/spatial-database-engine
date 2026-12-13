@@ -529,8 +529,13 @@ mod tests {
         let f = parse_feature(br#"{"type":"Point","coordinates":[1,2]}"#).unwrap();
         assert!(f.id.is_none() && f.properties.is_none());
         assert!(parse_feature(br#"{"type":"Feature","geometry":null,"properties":{}}"#).is_err());
-        assert!(parse_feature(br#"{"type":"Feature","geometry":{"type":"Point","coordinates":[1,2]},"properties":[1]}"#).is_err());
-        assert!(parse_feature(br#"{"type":"Feature","id":true,"geometry":{"type":"Point","coordinates":[1,2]}}"#).is_err());
+        assert!(
+            parse_feature(br#"{"type":"Feature","geometry":{"type":"Point","coordinates":[1,2]},"properties":[1]}"#)
+                .is_err()
+        );
+        assert!(
+            parse_feature(br#"{"type":"Feature","id":true,"geometry":{"type":"Point","coordinates":[1,2]}}"#).is_err()
+        );
     }
 
     #[test]

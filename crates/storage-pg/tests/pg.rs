@@ -20,7 +20,11 @@ async fn scratch_db(tag: &str) -> Option<String> {
     let (client, conn) = tokio_postgres::connect(&admin, NoTls).await.unwrap();
     tokio::spawn(conn);
     // Drop databases left by earlier runs of this test.
-    for row in client.query("SELECT datname FROM pg_database WHERE datname LIKE $1", &[&format!("sdb_test_{tag}_%")]).await.unwrap() {
+    for row in client
+        .query("SELECT datname FROM pg_database WHERE datname LIKE $1", &[&format!("sdb_test_{tag}_%")])
+        .await
+        .unwrap()
+    {
         let old: &str = row.get(0);
         client.batch_execute(&format!("DROP DATABASE IF EXISTS {old} WITH (FORCE)")).await.unwrap();
     }
@@ -45,7 +49,10 @@ async fn commit_and_load_roundtrip() {
     let b = s.create_collection("b", None).await.unwrap();
     assert!(s.create_collection("a", None).await.is_err());
 
-    let poly = geojson::parse_geometry(br#"{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]],[[0.2,0.1],[0.3,0.1],[0.3,0.2],[0.2,0.1]]]}"#).unwrap();
+    let poly = geojson::parse_geometry(
+        br#"{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]],[[0.2,0.1],[0.3,0.1],[0.3,0.2],[0.2,0.1]]]}"#,
+    )
+    .unwrap();
     let mut batch = CommitBatch::default();
     for i in 0..20_000u64 {
         let g = Geometry::Point(Point::new(i as f64 * 1e-3, 0.5));
@@ -111,8 +118,13 @@ async fn engine_recovers_from_postgres() {
                     if rng.random_bool(0.1) {
                         WriteOp::Delete { collection: "r".into(), id: id.into(), precondition: Precondition::None }
                     } else {
-                        let g = Geometry::Point(Point::new(rng.random_range(-180.0..180.0), rng.random_range(-90.0..90.0)));
-                        WriteOp::Upsert { collection: "r".into(), feature: NewFeature::new(id, g, None).unwrap(), precondition: Precondition::None }
+                        let g =
+                            Geometry::Point(Point::new(rng.random_range(-180.0..180.0), rng.random_range(-90.0..90.0)));
+                        WriteOp::Upsert {
+                            collection: "r".into(),
+                            feature: NewFeature::new(id, g, None).unwrap(),
+                            precondition: Precondition::None,
+                        }
                     }
                 })
                 .collect();

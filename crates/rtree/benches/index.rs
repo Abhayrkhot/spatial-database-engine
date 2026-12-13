@@ -20,10 +20,7 @@ fn points(n: usize, seed: u64) -> Vec<(f64, f64)> {
 /// Square windows that each hold about `expected` points.
 fn windows(n: usize, expected: f64, count: usize) -> Vec<Rect> {
     let side = EXTENT * (expected / n as f64).sqrt();
-    points(count, 99)
-        .into_iter()
-        .map(|(x, y)| Rect::new(x, y, x + side, y + side))
-        .collect()
+    points(count, 99).into_iter().map(|(x, y)| Rect::new(x, y, x + side, y + side)).collect()
 }
 
 fn bench(c: &mut Criterion) {

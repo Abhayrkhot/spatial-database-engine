@@ -1,0 +1,25 @@
+# Local deployment: Postgres plus sdbd.   docker compose -f deploy/docker-compose.yml up --build
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: sdb
+      POSTGRES_PASSWORD: sdb # local development only
+      POSTGRES_DB: sdb
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "sdb"]
+      interval: 2s
+      retries: 30
+  sdbd:
+    build: { context: .., dockerfile: docker/Dockerfile }
+    environment:
+      SDB_DATABASE_URL: postgres://sdb:sdb@postgres:5432/sdb
+      RUST_LOG: info
+    ports: ["8080:8080"]
+    depends_on:
+      postgres: { condition: service_healthy }
+    # Crash-only design: on a storage failure sdbd exits and recovers from Postgres on restart.
+    restart: unless-stopped
+volumes:
+  pgdata:

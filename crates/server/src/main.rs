@@ -220,26 +220,31 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
     };
     let compression = CompressionLayer::new()
         .compress_when(SizeAbove::new(8 * 1024).and(NotForContentType::const_new("application/x-ndjson")));
-    let app = api::router(state)
-        .layer(axum::middleware::from_fn(telemetry::track))
-        .layer(
-            ServiceBuilder::new()
-                .layer(SetRequestIdLayer::x_request_id(telemetry::RequestIds::new()))
-                .layer(PropagateRequestIdLayer::x_request_id())
-                .layer(CatchPanicLayer::new())
-                .layer(HandleErrorLayer::new(|_: BoxError| async {
-                    ApiError { retry_after: Some(1), ..ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "overloaded", "too many concurrent requests") }
-                }))
-                .load_shed()
-                .concurrency_limit(args.max_concurrency.max(1))
-                .layer(TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, Duration::from_secs(args.request_timeout_secs)))
-                .layer(compression)
-                .layer(DefaultBodyLimit::max(args.max_body_bytes)),
-        );
+    let app = api::router(state).layer(axum::middleware::from_fn(telemetry::track)).layer(
+        ServiceBuilder::new()
+            .layer(SetRequestIdLayer::x_request_id(telemetry::RequestIds::new()))
+            .layer(PropagateRequestIdLayer::x_request_id())
+            .layer(CatchPanicLayer::new())
+            .layer(HandleErrorLayer::new(|_: BoxError| async {
+                ApiError {
+                    retry_after: Some(1),
+                    ..ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "overloaded", "too many concurrent requests")
+                }
+            }))
+            .load_shed()
+            .concurrency_limit(args.max_concurrency.max(1))
+            .layer(TimeoutLayer::with_status_code(
+                StatusCode::SERVICE_UNAVAILABLE,
+                Duration::from_secs(args.request_timeout_secs),
+            ))
+            .layer(compression)
+            .layer(DefaultBodyLimit::max(args.max_body_bytes)),
+    );
 
-    let listener = TcpListener::bind(args.listen).await.with_context(|| format!("binding {}", args.listen))?.tap_io(|tcp| {
-        let _ = tcp.set_nodelay(true);
-    });
+    let listener =
+        TcpListener::bind(args.listen).await.with_context(|| format!("binding {}", args.listen))?.tap_io(|tcp| {
+            let _ = tcp.set_nodelay(true);
+        });
     info!(addr = %args.listen, version = env!("CARGO_PKG_VERSION"), "listening");
 
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel::<Option<Stop>>(None);

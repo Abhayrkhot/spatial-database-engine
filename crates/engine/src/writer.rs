@@ -27,7 +27,9 @@ use tracing::{error, info, warn};
 
 use crate::collection::{CollectionInfo, CollectionState};
 use crate::storage::{CommitBatch, Storage, StorageError};
-use crate::{Catalog, Collection, EngineConfig, EngineError, OpResult, OpStatus, Precondition, Shared, Status, WriteOp};
+use crate::{
+    Catalog, Collection, EngineConfig, EngineError, OpResult, OpStatus, Precondition, Shared, Status, WriteOp,
+};
 
 pub(crate) type WriteReply = oneshot::Sender<Result<Vec<OpResult>, EngineError>>;
 
@@ -202,7 +204,8 @@ impl<S: Storage> Writer<S> {
                 let state = CollectionState::new(Arc::clone(&meta));
                 let info = state.info();
                 let mut next = (*current).clone();
-                next.by_name.insert(Arc::clone(&meta.name), Arc::new(Collection { meta, state: ArcSwap::from_pointee(state) }));
+                next.by_name
+                    .insert(Arc::clone(&meta.name), Arc::new(Collection { meta, state: ArcSwap::from_pointee(state) }));
                 self.shared.catalog.store(Arc::new(next));
                 info!(collection = %name, "collection created");
                 let _ = reply.send(Ok(info));
@@ -219,7 +222,11 @@ impl<S: Storage> Writer<S> {
         }
     }
 
-    async fn drop_collection(&mut self, name: String, reply: oneshot::Sender<Result<(), EngineError>>) -> Result<(), String> {
+    async fn drop_collection(
+        &mut self,
+        name: String,
+        reply: oneshot::Sender<Result<(), EngineError>>,
+    ) -> Result<(), String> {
         let current = self.shared.catalog.load_full();
         let Some(c) = current.by_name.get(name.as_str()) else {
             let _ = reply.send(Err(EngineError::CollectionNotFound(name)));

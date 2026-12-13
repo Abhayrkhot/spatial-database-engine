@@ -226,7 +226,8 @@ impl<T, const M: usize> RTree<T, M> {
                 }
             }
         }
-        let mut out: Vec<(f64, &Rect, &T)> = best.into_iter().map(|b| (b.dist2, &b.entry.rect, &b.entry.item)).collect();
+        let mut out: Vec<(f64, &Rect, &T)> =
+            best.into_iter().map(|b| (b.dist2, &b.entry.rect, &b.entry.item)).collect();
         out.sort_by(|a, b| a.0.total_cmp(&b.0));
         out
     }

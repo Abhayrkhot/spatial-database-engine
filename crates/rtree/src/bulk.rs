@@ -110,10 +110,7 @@ where
     let pack_slice = |(mut s, sizes): (Vec<E>, &[usize])| -> Vec<Child<T, M>> {
         sort_by_center(&mut s, &rect_of, false);
         let mut it = s.into_iter();
-        sizes
-            .iter()
-            .map(|&sz| finish(it.by_ref().take(sz).collect()))
-            .collect()
+        sizes.iter().map(|&sz| finish(it.by_ref().take(sz).collect())).collect()
     };
 
     #[cfg(feature = "parallel")]
