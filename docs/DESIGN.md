@@ -28,9 +28,16 @@ Every node is reference counted (`Arc`) and immutable while shared. Mutation use
 delete copies the root-to-leaf path it touches (about `height` nodes) and nothing else.
 Cloning a tree is O(1) and produces an independent snapshot.
 
-* **Node layout.** Entries are stored inline in the node allocation (`ArrayVec<_, M>`), so
-  descending one level is one pointer dereference. An earlier `Vec`-backed layout needed two
-  (the `Arc`, then the `Vec` buffer); switching cut window-query latency by about 13%.
+* **Node layout.** Entries are stored inline in the node allocation, so descending one level
+  is one pointer dereference (an earlier `Vec`-backed layout needed two; switching cut
+  window-query latency by about 13%). The entries' rectangles are stored as four coordinate
+  arrays (`min_x[M]`, `min_y[M]`, `max_x[M]`, `max_y[M]`) beside the items or child pointers.
+  A query tests every slot of a node in one fixed-length pass, which compiles to vector
+  compares producing a bit mask, and then visits only the set bits; nearest-neighbour search
+  computes all slot distances the same way. Unused slots hold an inverted empty rectangle (the
+  identity of `union`), and masks are limited to live slots. This layout made warm window
+  queries about 2x faster than `rstar`, where the array-of-rectangles layout had been 15-25%
+  slower.
 * **Fan-out.** `M = 16`, chosen with `crates/rtree/examples/fanout_sweep.rs` on 1M points:
   window queries were fastest at 16, 10-NN within a few percent of the best, and inserts
   (which copy a node per level) cheaper than at 32 or 48.
@@ -38,6 +45,12 @@ Cloning a tree is O(1) and produces an independent snapshot.
   children are leaves (among the 16 least-enlargement candidates) and area enlargement above;
   overfull nodes split with the R* margin/overlap heuristic. Forced reinsertion is omitted: it
   would touch many paths per insert, and with copy-on-write every touched path is a copy.
+* **Batch insertion** places many items in one top-down pass: each node assigns the incoming
+  items to its children with the same ChooseSubtree, then fills the children that received
+  items in parallel (rayon), since disjoint subtrees share nothing and copy-on-write keeps the
+  old version intact. A node left with more than `M` entries is re-partitioned (one R* split
+  up to `2M` entries, STR packing beyond) and the new nodes travel up; the root grows as many
+  levels as needed. The writer applies every group's inserts this way.
 * **Deletion** condenses the tree. Underfull nodes are dissolved and their entries, or whole
   subtrees, are reinserted at their original level, so all non-root nodes keep 40-100% fill.
 * **Bulk loading** uses Sort-Tile-Recursive packing, parallel with rayon. Entries are spread
@@ -76,7 +89,10 @@ whole stream, so exports are consistent even under heavy writes.
 
 `IdIndex` is 64 HAMT shards (`imbl::HashMap`) behind an `Arc`. Persistence gives snapshot
 semantics; sharding lets recovery build the map on every core in parallel (one HAMT with ten
-million inserts takes seconds).
+million inserts takes seconds) and lets the writer update the shards in parallel. Each entry is
+the feature itself, keyed by its id (a `()` value): copying a trie node clones every entry in
+it, so one reference count per entry instead of two (id and feature) halves the shared
+counters an insert touches.
 
 Features are immutable. An update creates a new `Feature` with a higher version; queries holding
 the old snapshot keep the old feature.
@@ -90,15 +106,23 @@ All mutations go through a single writer thread with its own current-thread Toki
 2. The writer takes everything queued (up to `max_batch_ops`, 16,384 operations) as one group.
    While one group commits, the next accumulates: commit cost is amortised exactly when load
    is high, and a lone request does not wait for a timer.
-3. For each touched collection the writer clones the published state (O(1)) and applies the
-   group's operations to the clone, checking preconditions (`If-Match` version, create-only,
-   update-only) in order. An atomic request is applied to a scratch clone that is kept only
-   if all its operations succeed, so rollback is free.
-4. The net effect (the last state of every touched key) is committed to storage. While that
-   commit is in flight, the next group is already being applied in memory on top of it
-   (pipelining), so the writer's CPU work hides behind the commit round trip.
-5. Only after the commit are the new states published (one pointer swap per collection) and
+3. For each touched collection the writer clones the published state (O(1)) and resolves the
+   group's operations in order against it plus an overlay of the ids the group has already
+   changed: preconditions (`If-Match` version, create-only, update-only), versions and storage
+   effects. An atomic request that fails is undone from a small undo log.
+4. The group's net changes are applied to the clone in one parallel pass: the R-tree removes
+   replaced features and batch-inserts the new ones while the id index updates its shards on
+   separate threads.
+5. The net effect (the last state of every touched key) is committed to storage. While that
+   commit is in flight, the next group is already being applied on a blocking-pool thread on
+   top of it (pipelining), and the writer thread keeps driving the commit's I/O, so the
+   in-memory work hides behind the commit.
+6. Only after the commit are the new states published (one pointer swap per collection) and
    the requests answered. An acknowledged write is durable.
+
+Applying a group on one thread used to take as long as its commit (68 ms per 20K operations
+on a 3M-feature collection), which capped durable ingest near 280K features/s; the staged,
+parallel apply brought it to about 30 ms.
 
 **Parallel commits.** One Postgres backend inserts only so many rows per second, so a group's
 net effect is split into *parts* and committed over several connections at once. Each atomic
@@ -127,10 +151,9 @@ middle of some reader's query. Query results likewise borrow features from the s
 of cloning their `Arc`s: an atomic reference-count update per hit would make readers on
 different cores write to the same cache lines whenever they hit the same popular area.
 
-Why a single writer rather than per-collection locks or a concurrent tree? Postgres commits
-are the bottleneck of durable writes, not the in-memory index (an insert costs about 2 µs, a
-commit milliseconds), and one ordered stream of transactions makes versions, preconditions and
-atomic batches simple and obviously correct. Reads, which dominate spatial workloads, scale
+Why a single writer rather than per-collection locks or a concurrent tree? One ordered stream
+of transactions makes versions, preconditions and atomic batches simple and obviously correct,
+and the parts that cost CPU (applying a group, encoding the commit) are parallel inside it. Reads, which dominate spatial workloads, scale
 across all cores because they never synchronise with the writer.
 
 ## Storage: Postgres
@@ -146,9 +169,16 @@ sdb_features(collection_id, id, version, geometry bytea /* WKB */, properties js
   each have a stale in-memory view. All writes go through that connection, so losing the
   connection also releases the lock and stops writes; the server notices and restarts.
 * **Commits** are one pipelined round trip per connection: `BEGIN`, the fence check, an
-  `UNNEST`-based upsert, an `UNNEST`-based delete, the version counter and `COMMIT` are all
-  queued before the first response is read. One statement per kind keeps the cost independent
-  of batch size. Groups of 2,048 rows or more are spread over up to 8 connections.
+  `UNNEST`-based insert, update and delete, the version counter and `COMMIT` are all queued
+  before the first response is read. One statement per kind keeps the cost independent of
+  batch size. Groups of 2,048 rows or more are spread over up to 8 connections.
+* **Inserts and updates instead of upserts.** The engine is the only writer and knows which
+  rows Postgres holds, so new rows go out as plain `INSERT`s and replaced rows as `UPDATE`s;
+  `INSERT ... ON CONFLICT` pays for a speculative insertion on every row (about 35-40% more
+  backend time per row in a direct comparison). The knowledge is checked, not trusted: an
+  insert of an existing row fails on the primary key, and updates and deletes compare their
+  row counts with the rows sent (`sdb_expect`), so a disagreement aborts the transaction
+  instead of silently writing less than the engine acknowledged.
 * **Fencing.** Taking ownership increments an epoch in `sdb_owner`; every write transaction
   first checks the epoch in share mode. An old owner that lost its lock connection but still
   has a commit in flight on another connection either finishes before the new owner's
@@ -187,10 +217,16 @@ sdb_features(collection_id, id, version, geometry bytea /* WKB */, properties js
   pool so they cannot stall other requests on the same worker thread.
 * Every query has a scan budget (`max_scan` index candidates). Hitting it, or the limit, sets
   `truncated: true` in the response.
-* Load shedding (concurrency limit, 503), request timeouts, body limits, request ids, gzip for
+* Load shedding (in-flight limit, 503), request timeouts, body limits, request ids, gzip for
   large responses, panic isolation (500 instead of a dropped connection), Prometheus metrics,
-  JSON logs and graceful shutdown (drain requests, then flush the writer) are standard tower
-  middleware.
+  JSON logs and graceful shutdown (drain requests, then flush the writer).
+* **No shared writes on the request path.** At 300K requests/s, anything every core writes
+  per request costs more than the request itself: a profile showed about 15% of server CPU in
+  cache-line contention. So handler state is a `&'static` reference (extracting it is a
+  pointer copy, where cloning the engine handle touched several shared reference counts),
+  latency histograms are recorded into per-thread shards that are summed only when `/metrics`
+  is scraped, request ids come from per-thread counters, and the one shared write left is the
+  in-flight counter used for load shedding.
 
 ## Limits and non-goals
 
