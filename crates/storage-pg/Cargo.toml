@@ -1,0 +1,24 @@
+[package]
+name = "sdb-storage-pg"
+description = "Postgres storage for the spatial database engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+futures.workspace = true
+sdb-engine.workspace = true
+sdb-geom.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
+tokio-postgres.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+rand.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true
