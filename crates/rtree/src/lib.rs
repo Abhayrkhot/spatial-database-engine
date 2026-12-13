@@ -361,55 +361,47 @@ pub(crate) fn choose_subtree<const M: usize>(
     children_are_leaves: bool,
     candidates: usize,
 ) -> usize {
-    // A child that already covers `r` needs no enlargement and adds no overlap.
-    let mut covering: Option<(f64, usize)> = None;
-    for i in 0..len {
-        let c = rects.get(i);
-        if c.contains(r) {
-            let area = c.area();
-            if covering.is_none_or(|(a, _)| area < a) {
-                covering = Some((area, i));
+    let live = node::live(len);
+    let (area, enl) = rects.area_and_enlargement(r);
+    // A child that already covers `r` needs no enlargement and adds no overlap: the smallest.
+    let covering = rects.containing(r) & live;
+    if covering != 0 {
+        let mut best = (f64::INFINITY, 0usize);
+        let _ = node::for_each_bit::<()>(covering, |i| {
+            if area[i] < best.0 {
+                best = (area[i], i);
             }
-        }
-    }
-    if let Some((_, i)) = covering {
-        return i;
+            std::ops::ControlFlow::Continue(())
+        });
+        return best.1;
     }
 
     if !children_are_leaves || candidates <= 1 {
         let mut best = (f64::INFINITY, f64::INFINITY, 0usize);
         for i in 0..len {
-            let c = rects.get(i);
-            let (enl, area) = (c.enlargement(r), c.area());
-            if enl < best.0 || (enl == best.0 && area < best.1) {
-                best = (enl, area, i);
+            if enl[i] < best.0 || (enl[i] == best.0 && area[i] < best.1) {
+                best = (enl[i], area[i], i);
             }
         }
         return best.2;
     }
 
     // Leaf level: least overlap enlargement among the `candidates` children that need the least
-    // area enlargement.
-    let mut order: ArrayVec<(f64, usize), M> = (0..len).map(|i| (rects.get(i).enlargement(r), i)).collect();
+    // area enlargement. For child i, the overlap with its siblings grows by
+    // S(i ∪ r) - S(i), where S(q) sums q's overlap with every child: the terms for child i
+    // itself cancel (both equal its area), so each candidate costs two passes over the slots.
+    let mut order: ArrayVec<(f64, usize), M> = (0..len).map(|i| (enl[i], i)).collect();
     let k = candidates.min(order.len());
     if k < order.len() {
         order.select_nth_unstable_by(k - 1, |a, b| a.0.total_cmp(&b.0));
         order.truncate(k);
     }
     let mut best = (f64::INFINITY, f64::INFINITY, f64::INFINITY, 0usize);
-    for &(enl, i) in &order {
+    for &(e, i) in &order {
         let before = rects.get(i);
-        let after = before.union(r);
-        let mut delta = 0.0;
-        for j in 0..len {
-            if j != i {
-                let c = rects.get(j);
-                delta += after.overlap_area(&c) - before.overlap_area(&c);
-            }
-        }
-        let area = before.area();
-        if (delta, enl, area) < (best.0, best.1, best.2) {
-            best = (delta, enl, area, i);
+        let delta = rects.overlap_sum(&before.union(r)) - rects.overlap_sum(&before);
+        if (delta, e, area[i]) < (best.0, best.1, best.2) {
+            best = (delta, e, area[i], i);
         }
     }
     best.3

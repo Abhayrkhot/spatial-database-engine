@@ -94,6 +94,47 @@ impl<const M: usize> Rects<M> {
         m
     }
 
+    /// Bit `i` is set when slot `i` contains `r`. Unused slots never do.
+    #[inline]
+    pub(crate) fn containing(&self, r: &Rect) -> u64 {
+        let mut m = 0u64;
+        for i in 0..M {
+            let hit = (self.min_x[i] <= r.min_x)
+                & (self.min_y[i] <= r.min_y)
+                & (r.max_x <= self.max_x[i])
+                & (r.max_y <= self.max_y[i]);
+            m |= u64::from(hit) << i;
+        }
+        m
+    }
+
+    /// Area of every slot and the growth in area each would need to cover `r` (meaningless for
+    /// unused slots: mask with [`live`]).
+    #[inline]
+    pub(crate) fn area_and_enlargement(&self, r: &Rect) -> ([f64; M], [f64; M]) {
+        let (mut area, mut enl) = ([0.0; M], [0.0; M]);
+        for i in 0..M {
+            let a = (self.max_x[i] - self.min_x[i]) * (self.max_y[i] - self.min_y[i]);
+            let u = (self.max_x[i].max(r.max_x) - self.min_x[i].min(r.min_x))
+                * (self.max_y[i].max(r.max_y) - self.min_y[i].min(r.min_y));
+            area[i] = a;
+            enl[i] = u - a;
+        }
+        (area, enl)
+    }
+
+    /// Sum over all slots of the area each shares with `q` (unused slots share none).
+    #[inline]
+    pub(crate) fn overlap_sum(&self, q: &Rect) -> f64 {
+        let mut ov = [0.0; M];
+        for i in 0..M {
+            let w = self.max_x[i].min(q.max_x) - self.min_x[i].max(q.min_x);
+            let h = self.max_y[i].min(q.max_y) - self.min_y[i].max(q.min_y);
+            ov[i] = if w > 0.0 && h > 0.0 { w * h } else { 0.0 };
+        }
+        ov.iter().sum()
+    }
+
     /// Squared distance from `(x, y)` to every slot (infinite for unused slots).
     #[inline]
     pub(crate) fn min_dist2(&self, x: f64, y: f64) -> [f64; M] {
@@ -236,6 +277,17 @@ mod tests {
             assert_eq!(rs.intersecting(&q), want_hit, "{q:?}");
             assert_eq!(rs.inside(&q) & live, want_in, "{q:?}");
         }
+        let probe = Rect::new(3.5, 0.2, 6.0, 1.7);
+        let want_cover: u64 =
+            rects.iter().enumerate().map(|(i, r)| u64::from(r.contains(&Rect::point(4.0, 0.25))) << i).sum();
+        assert_eq!(rs.containing(&Rect::point(4.0, 0.25)), want_cover);
+        let (area, enl) = rs.area_and_enlargement(&probe);
+        for (i, r) in rects.iter().enumerate() {
+            assert_eq!(area[i], r.area());
+            assert_eq!(enl[i], r.enlargement(&probe));
+        }
+        let want_ov: f64 = rects.iter().map(|r| r.overlap_area(&probe)).sum();
+        assert!((rs.overlap_sum(&probe) - want_ov).abs() < 1e-12);
         let d = rs.min_dist2(0.0, 5.0);
         for (i, r) in rects.iter().enumerate() {
             assert_eq!(d[i], r.min_dist2(0.0, 5.0));
