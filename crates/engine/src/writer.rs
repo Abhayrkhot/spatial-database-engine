@@ -1,0 +1,402 @@
+//! The single writer.
+//!
+//! All mutations go through one thread, which makes ordering trivial and lets reads stay
+//! lock-free. Throughput comes from group commit: while one storage commit is in flight,
+//! requests queue up, and the next iteration takes everything queued (up to `max_batch_ops`)
+//! into one transaction. Per group:
+//!
+//! 1. clone the touched collections' published states (O(1), persistent structures),
+//! 2. apply each request to the clones, checking preconditions; an atomic request applies to
+//!    a scratch clone that is kept only if every operation succeeds,
+//! 3. commit the net effect to storage in one transaction,
+//! 4. publish the new states (one atomic pointer swap per collection) and reply.
+//!
+//! A storage failure leaves the outcome of the commit unknown. The writer then fails every
+//! pending request and stops; the process restarts and recovers from storage (crash-only).
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::sync::Arc;
+use std::time::Instant;
+
+use arc_swap::ArcSwap;
+use metrics::{counter, gauge, histogram};
+use rayon::prelude::*;
+use tokio::sync::{mpsc, oneshot, watch};
+use tracing::{error, info, warn};
+
+use crate::collection::{CollectionInfo, CollectionState};
+use crate::storage::{CommitBatch, Storage, StorageError};
+use crate::{Catalog, Collection, EngineConfig, EngineError, OpResult, OpStatus, Precondition, Shared, Status, WriteOp};
+
+pub(crate) type WriteReply = oneshot::Sender<Result<Vec<OpResult>, EngineError>>;
+
+pub(crate) enum Command {
+    Write { ops: Vec<WriteOp>, atomic: bool, reply: WriteReply },
+    Create { name: String, extent: Option<[f64; 4]>, reply: oneshot::Sender<Result<CollectionInfo, EngineError>> },
+    Drop { name: String, reply: oneshot::Sender<Result<(), EngineError>> },
+    Shutdown { reply: oneshot::Sender<()> },
+}
+
+impl Command {
+    fn fail(self, e: &EngineError) {
+        match self {
+            Command::Write { reply, .. } => drop(reply.send(Err(e.clone()))),
+            Command::Create { reply, .. } => drop(reply.send(Err(e.clone()))),
+            Command::Drop { reply, .. } => drop(reply.send(Err(e.clone()))),
+            Command::Shutdown { reply } => drop(reply.send(())),
+        }
+    }
+}
+
+/// Sets the status to `Failed` if the writer thread unwinds (a bug); a panic must never leave
+/// the engine looking healthy.
+struct PanicGuard(watch::Sender<Status>);
+
+impl Drop for PanicGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.send_replace(Status::Failed("writer thread panicked".into()));
+        }
+    }
+}
+
+pub(crate) struct Writer<S> {
+    pub(crate) storage: S,
+    pub(crate) rx: mpsc::Receiver<Command>,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) status: watch::Sender<Status>,
+    pub(crate) config: EngineConfig,
+}
+
+/// One effect on storage, in application order.
+struct Effect {
+    collection: u32,
+    id: Arc<str>,
+    value: Option<crate::FeatureRef>,
+}
+
+type Working = HashMap<Arc<str>, (Arc<Collection>, CollectionState)>;
+
+impl<S: Storage> Writer<S> {
+    pub(crate) fn run(self) {
+        let guard = PanicGuard(self.status.clone());
+        let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(rt) => rt,
+            Err(e) => {
+                self.status.send_replace(Status::Failed(format!("writer runtime: {e}")));
+                return;
+            }
+        };
+        rt.block_on(self.main());
+        drop(guard);
+    }
+
+    async fn main(mut self) {
+        if let Err(e) = self.load().await {
+            error!(error = %e, "recovery failed");
+            self.status.send_replace(Status::Failed(format!("recovery failed: {e}")));
+            self.drain(&EngineError::Unavailable("engine failed to start".into()));
+            return;
+        }
+        self.status.send_replace(Status::Ready);
+        let mut pending: Option<Command> = None;
+        loop {
+            let cmd = match pending.take() {
+                Some(c) => c,
+                None => match self.rx.recv().await {
+                    Some(c) => c,
+                    None => break,
+                },
+            };
+            let result = match cmd {
+                Command::Write { .. } => {
+                    let mut group = vec![cmd];
+                    let mut ops = op_count(&group[0]);
+                    while ops < self.config.max_batch_ops {
+                        match self.rx.try_recv() {
+                            Ok(c @ Command::Write { .. }) => {
+                                ops += op_count(&c);
+                                group.push(c);
+                            }
+                            Ok(other) => {
+                                pending = Some(other);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    gauge!("sdb_write_queue_depth").set(self.rx.len() as f64);
+                    self.commit_group(group).await
+                }
+                Command::Create { name, extent, reply } => self.create(name, extent, reply).await,
+                Command::Drop { name, reply } => self.drop_collection(name, reply).await,
+                Command::Shutdown { reply } => {
+                    info!("writer stopping");
+                    self.status.send_replace(Status::Stopped);
+                    self.drain(&EngineError::Unavailable("engine is shutting down".into()));
+                    let _ = reply.send(());
+                    return;
+                }
+            };
+            if let Err(fatal) = result {
+                error!(error = %fatal, "writer stopping after a storage failure");
+                self.status.send_replace(Status::Failed(fatal.clone()));
+                self.drain(&EngineError::Unavailable(format!("storage failure: {fatal}")));
+                return;
+            }
+        }
+        self.status.send_replace(Status::Stopped);
+    }
+
+    /// Closes the queue and fails everything still in it.
+    fn drain(&mut self, e: &EngineError) {
+        self.rx.close();
+        while let Ok(cmd) = self.rx.try_recv() {
+            cmd.fail(e);
+        }
+    }
+
+    async fn load(&mut self) -> Result<(), StorageError> {
+        let t = Instant::now();
+        let loaded = self.storage.load().await?;
+        let fetched = t.elapsed();
+        let total: usize = loaded.iter().map(|c| c.features.len()).sum();
+        let states: Vec<CollectionState> = loaded
+            .into_par_iter()
+            .map(|c| CollectionState::from_features(Arc::new(c.meta), c.features, c.last_version))
+            .collect();
+        let mut catalog = Catalog::default();
+        for s in states {
+            gauge!("sdb_features", "collection" => s.meta.name.to_string()).set(s.len() as f64);
+            let c = Arc::new(Collection { meta: Arc::clone(&s.meta), state: ArcSwap::from_pointee(s) });
+            catalog.by_name.insert(Arc::clone(&c.meta.name), c);
+        }
+        let collections = catalog.by_name.len();
+        self.shared.catalog.store(Arc::new(catalog));
+        info!(
+            collections,
+            features = total,
+            fetch_ms = fetched.as_millis() as u64,
+            total_ms = t.elapsed().as_millis() as u64,
+            "recovered state from storage"
+        );
+        histogram!("sdb_recovery_seconds").record(t.elapsed().as_secs_f64());
+        Ok(())
+    }
+
+    async fn create(
+        &mut self,
+        name: String,
+        extent: Option<[f64; 4]>,
+        reply: oneshot::Sender<Result<CollectionInfo, EngineError>>,
+    ) -> Result<(), String> {
+        let current = self.shared.catalog.load_full();
+        if current.by_name.contains_key(name.as_str()) {
+            let _ = reply.send(Err(EngineError::CollectionExists(name)));
+            return Ok(());
+        }
+        match self.storage.create_collection(&name, extent).await {
+            Ok(meta) => {
+                let meta = Arc::new(meta);
+                let state = CollectionState::new(Arc::clone(&meta));
+                let info = state.info();
+                let mut next = (*current).clone();
+                next.by_name.insert(Arc::clone(&meta.name), Arc::new(Collection { meta, state: ArcSwap::from_pointee(state) }));
+                self.shared.catalog.store(Arc::new(next));
+                info!(collection = %name, "collection created");
+                let _ = reply.send(Ok(info));
+                Ok(())
+            }
+            Err(StorageError::AlreadyExists(n)) => {
+                let _ = reply.send(Err(EngineError::CollectionExists(n)));
+                Ok(())
+            }
+            Err(StorageError::Other(e)) => {
+                let _ = reply.send(Err(EngineError::Unavailable(format!("storage failure: {e}"))));
+                Err(e)
+            }
+        }
+    }
+
+    async fn drop_collection(&mut self, name: String, reply: oneshot::Sender<Result<(), EngineError>>) -> Result<(), String> {
+        let current = self.shared.catalog.load_full();
+        let Some(c) = current.by_name.get(name.as_str()) else {
+            let _ = reply.send(Err(EngineError::CollectionNotFound(name)));
+            return Ok(());
+        };
+        match self.storage.drop_collection(&c.meta).await {
+            Ok(()) => {
+                let mut next = (*current).clone();
+                next.by_name.remove(name.as_str());
+                self.shared.catalog.store(Arc::new(next));
+                gauge!("sdb_features", "collection" => name.clone()).set(0.0);
+                info!(collection = %name, "collection dropped");
+                let _ = reply.send(Ok(()));
+                Ok(())
+            }
+            Err(e) => {
+                let _ = reply.send(Err(EngineError::Unavailable(format!("storage failure: {e}"))));
+                Err(e.to_string())
+            }
+        }
+    }
+
+    async fn commit_group(&mut self, group: Vec<Command>) -> Result<(), String> {
+        let started = Instant::now();
+        let catalog = self.shared.catalog.load_full();
+        let mut working: Working = HashMap::new();
+        let mut effects: Vec<Effect> = Vec::new();
+        let mut replies: Vec<(WriteReply, Result<Vec<OpResult>, EngineError>)> = Vec::with_capacity(group.len());
+        let mut op_total = 0usize;
+
+        for cmd in group {
+            let Command::Write { ops, atomic, reply } = cmd else { continue };
+            op_total += ops.len();
+            if atomic {
+                let mut scratch = working.clone();
+                let mut local = Vec::with_capacity(ops.len());
+                let mut results = Vec::with_capacity(ops.len());
+                let mut failed = None;
+                for (index, op) in ops.into_iter().enumerate() {
+                    let r = apply(&catalog, &mut scratch, op, &mut local);
+                    if r.status.is_success() {
+                        results.push(r);
+                    } else {
+                        failed = Some(EngineError::AtomicRollback { index, result: r });
+                        break;
+                    }
+                }
+                match failed {
+                    None => {
+                        working = scratch;
+                        effects.extend(local);
+                        replies.push((reply, Ok(results)));
+                    }
+                    Some(e) => replies.push((reply, Err(e))),
+                }
+            } else {
+                let results = ops.into_iter().map(|op| apply(&catalog, &mut working, op, &mut effects)).collect();
+                replies.push((reply, Ok(results)));
+            }
+        }
+
+        if !effects.is_empty() {
+            let batch = net_effect(effects, &working);
+            let commit_started = Instant::now();
+            if let Err(e) = self.storage.commit(&batch).await {
+                let err = EngineError::Unavailable(format!("storage commit failed, outcome unknown: {e}"));
+                for (reply, _) in replies {
+                    let _ = reply.send(Err(err.clone()));
+                }
+                return Err(e.to_string());
+            }
+            histogram!("sdb_commit_seconds").record(commit_started.elapsed().as_secs_f64());
+            histogram!("sdb_commit_rows").record(batch.len() as f64);
+            for (_, (collection, state)) in working {
+                gauge!("sdb_features", "collection" => collection.meta.name.to_string()).set(state.len() as f64);
+                collection.state.store(Arc::new(state));
+            }
+        }
+        counter!("sdb_write_ops_total").increment(op_total as u64);
+        counter!("sdb_write_requests_total").increment(replies.len() as u64);
+        histogram!("sdb_write_group_seconds").record(started.elapsed().as_secs_f64());
+        for (reply, r) in replies {
+            let _ = reply.send(r);
+        }
+        Ok(())
+    }
+}
+
+fn op_count(c: &Command) -> usize {
+    match c {
+        Command::Write { ops, .. } => ops.len().max(1),
+        _ => 1,
+    }
+}
+
+fn check(cond: Precondition, existing: Option<&crate::FeatureRef>) -> Option<OpStatus> {
+    match (cond, existing) {
+        (Precondition::None, _) => None,
+        (Precondition::IfMatch(v), Some(f)) if f.version == v => None,
+        (Precondition::IfMatch(_), Some(_)) => Some(OpStatus::PreconditionFailed),
+        (Precondition::IfMatch(_), None) => Some(OpStatus::NotFound),
+        (Precondition::IfAbsent, None) => None,
+        (Precondition::IfAbsent, Some(_)) => Some(OpStatus::AlreadyExists),
+        (Precondition::IfExists, Some(_)) => None,
+        (Precondition::IfExists, None) => Some(OpStatus::NotFound),
+    }
+}
+
+/// Applies one operation to the working state and records its storage effect.
+fn apply(catalog: &Catalog, working: &mut Working, op: WriteOp, effects: &mut Vec<Effect>) -> OpResult {
+    let (name, id) = match &op {
+        WriteOp::Upsert { collection, feature, .. } => (collection, &feature.id),
+        WriteOp::Delete { collection, id, .. } => (collection, id),
+    };
+    let id = Arc::clone(id);
+    let state = match working.entry(Arc::clone(name)) {
+        Entry::Occupied(e) => &mut e.into_mut().1,
+        Entry::Vacant(v) => match catalog.by_name.get(name) {
+            Some(c) => {
+                let state = (*c.state.load_full()).clone();
+                &mut v.insert((Arc::clone(c), state)).1
+            }
+            None => return OpResult { id, status: OpStatus::CollectionNotFound, version: None, current_version: None },
+        },
+    };
+    match op {
+        WriteOp::Upsert { feature, precondition, .. } => {
+            let existing = state.by_id.get(&feature.id).cloned();
+            if let Some(status) = check(precondition, existing.as_ref()) {
+                return OpResult { id, status, version: None, current_version: existing.map(|f| f.version) };
+            }
+            state.last_version += 1;
+            let f = Arc::new(feature.into_feature(state.last_version));
+            if let Some(old) = &existing {
+                let removed = state.tree.remove(&old.bbox, |x| Arc::ptr_eq(x, old));
+                assert!(removed.is_some(), "index out of sync: {} missing from the R-tree", old.id);
+            }
+            state.tree.insert(f.bbox, Arc::clone(&f));
+            state.by_id.insert(Arc::clone(&f));
+            effects.push(Effect { collection: state.meta.id, id: Arc::clone(&id), value: Some(Arc::clone(&f)) });
+            let status = if existing.is_some() { OpStatus::Updated } else { OpStatus::Created };
+            OpResult { id, status, version: Some(f.version), current_version: None }
+        }
+        WriteOp::Delete { precondition, .. } => {
+            let existing = state.by_id.get(&id).cloned();
+            let Some(old) = existing else {
+                return OpResult { id, status: OpStatus::NotFound, version: None, current_version: None };
+            };
+            if let Some(status) = check(precondition, Some(&old)) {
+                return OpResult { id, status, version: None, current_version: Some(old.version) };
+            }
+            let removed = state.tree.remove(&old.bbox, |x| Arc::ptr_eq(x, &old));
+            assert!(removed.is_some(), "index out of sync: {} missing from the R-tree", old.id);
+            state.by_id.remove(&id);
+            state.last_version += 1;
+            effects.push(Effect { collection: state.meta.id, id: Arc::clone(&id), value: None });
+            OpResult { id, status: OpStatus::Deleted, version: Some(state.last_version), current_version: None }
+        }
+    }
+}
+
+/// Collapses effects to the final state of each key.
+fn net_effect(effects: Vec<Effect>, working: &Working) -> CommitBatch {
+    let mut last: HashMap<(u32, Arc<str>), Option<crate::FeatureRef>> = HashMap::with_capacity(effects.len());
+    for e in effects {
+        last.insert((e.collection, e.id), e.value);
+    }
+    let mut batch = CommitBatch::default();
+    for ((c, id), v) in last {
+        match v {
+            Some(f) => batch.upserts.push((c, f)),
+            None => batch.deletes.push((c, id)),
+        }
+    }
+    batch.versions = working.values().map(|(c, s)| (c.meta.id, s.last_version)).collect();
+    if batch.upserts.len() + batch.deletes.len() > 1_000_000 {
+        warn!(rows = batch.len(), "very large commit");
+    }
+    batch
+}

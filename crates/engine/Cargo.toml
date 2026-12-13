@@ -1,0 +1,29 @@
+[package]
+name = "sdb-engine"
+description = "Spatial database engine: collections, snapshot queries and a group-committing single writer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+imbl.workspace = true
+metrics.workspace = true
+rayon.workspace = true
+sdb-geom.workspace = true
+sdb-rtree.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "macros"] }
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+rand.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+
+[lints]
+workspace = true
