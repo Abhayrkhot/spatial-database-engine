@@ -1,3 +1,3 @@
-{"bench": "recovery", "run": 1, "start_to_ready_ms": 2925, "features": 10000000, "streams": 8, "stream_ms": 1316, "fetch_ms": 1317, "recover_total_ms": 2514}
-{"bench": "recovery", "run": 2, "start_to_ready_ms": 2976, "features": 10000000, "streams": 8, "stream_ms": 1311, "fetch_ms": 1311, "recover_total_ms": 2537}
-{"bench": "recovery", "run": 3, "start_to_ready_ms": 2961, "features": 10000000, "streams": 8, "stream_ms": 1442, "fetch_ms": 1442, "recover_total_ms": 2700}
+{"bench": "recovery", "run": 1, "start_to_ready_ms": 2921, "features": 10000000, "streams": 8, "stream_ms": 1514, "fetch_ms": 1514, "recover_total_ms": 2622}
+{"bench": "recovery", "run": 2, "start_to_ready_ms": 2730, "features": 10000000, "streams": 8, "stream_ms": 1420, "fetch_ms": 1420, "recover_total_ms": 2518}
+{"bench": "recovery", "run": 3, "start_to_ready_ms": 2924, "features": 10000000, "streams": 8, "stream_ms": 1527, "fetch_ms": 1527, "recover_total_ms": 2676}

@@ -39,8 +39,8 @@ Cloning a tree is O(1) and produces an independent snapshot.
   queries about 2x faster than `rstar`, where the array-of-rectangles layout had been 15-25%
   slower.
 * **Fan-out.** `M = 16`, chosen with `crates/rtree/examples/fanout_sweep.rs` on 1M points:
-  window queries were fastest at 16, 10-NN within a few percent of the best, and inserts
-  (which copy a node per level) cheaper than at 32 or 48.
+  window queries are within 8% of the fastest fan-out (24), bounded 10-NN within 3% of the
+  best (8), and inserts (which copy a node per level) are 27% cheaper than at 24.
 * **Insertion** follows the R*-tree: ChooseSubtree minimises overlap enlargement when the
   children are leaves (among the 16 least-enlargement candidates) and area enlargement above;
   overfull nodes split with the R* margin/overlap heuristic. Forced reinsertion is omitted: it
@@ -63,7 +63,7 @@ Cloning a tree is O(1) and produces an independent snapshot.
     queue: used for "everything within d, nearest first";
   * a bounded branch-and-bound search for a known `k`, pruning nodes and entries against the
     current k-th best exact distance, with an optional filter. It keeps the queue small and is
-    about 25% faster than the iterator for k = 10.
+    about 30% faster than the iterator for k = 10.
 
 Correctness is checked by model-based property tests (random insert/remove/query/kNN/snapshot
 sequences against a brute-force vector, at five fan-outs, on dynamic and bulk-loaded trees, with
@@ -122,7 +122,10 @@ All mutations go through a single writer thread with its own current-thread Toki
 
 Applying a group on one thread used to take as long as its commit (68 ms per 20K operations
 on a 3M-feature collection), which capped durable ingest near 280K features/s; the staged,
-parallel apply brought it to about 30 ms.
+parallel apply brought it to about 30 ms. Groups under 256 operations skip both hand-offs
+(steps 4 and 5 run on the writer thread): with every core busy serving reads, waking another
+thread for a single write added about 2 ms to its latency (p50 3.6 to 5.6 ms in the mixed
+benchmark) for no gain.
 
 **Parallel commits.** One Postgres backend inserts only so many rows per second, so a group's
 net effect is split into *parts* and committed over several connections at once. Each atomic

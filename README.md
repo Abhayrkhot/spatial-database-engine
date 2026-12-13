@@ -13,14 +13,15 @@ and every table in [docs/RESULTS.md](docs/RESULTS.md).
 
 | | |
 |---|---|
-| Index vs brute force, 10M points | window query **1.63 µs vs 62.5 ms (99.997% less latency, 38,000x)**; 10-nearest 4.46 µs vs 174 ms |
-| HTTP throughput, 8 hardware threads | **276K window req/s**, **240K 10-NN req/s**, p99 under 0.7 ms |
-| vs PostGIS (same data, queries, cores) | **6.6-17.1x** the throughput at each system's best concurrency, 9-68x lower p99 |
+| Index vs brute force, 10M points | window query **0.76 µs vs 59.5 ms (99.999% less latency, 78,000x)**; 10-nearest 4.54 µs vs 171 ms (37,600x) |
+| HTTP throughput, 8 hardware threads | **363K window req/s**, **283K 10-NN req/s**, **428K get-by-id req/s**, p99 under 0.65 ms |
+| vs PostGIS (same data, queries, cores) | **8.8-17.6x** the throughput at each system's best concurrency, 7-69x lower p99 |
 | Correctness | **28,000** randomized queries (points and polygons) return exactly PostGIS's results |
-| Concurrent reads | **624K queries/s** on 16 threads; **355K/s** while a writer moves features |
-| Durable ingest | **252.6K features/s** over HTTP into Postgres (10M in 39.6 s) |
-| Recovery | 10M features streamed from Postgres and re-indexed in **2.5 s** |
-| Crash safety | 38 server SIGKILLs + 9 Postgres crashes under load: **0 of 1.27M** acknowledged writes lost |
+| Concurrent reads | **677K queries/s** in process on 12 threads; **385K/s** while a writer moves features |
+| Durable ingest | **526K features/s** over HTTP into Postgres (10M in 19.0 s; PostGIS's own `COPY` + index: 49.8 s) |
+| Recovery | 10M features streamed from Postgres and re-indexed in **2.6 s** |
+| vs `rstar` | window queries **2.1-2.3x faster**, bulk load 2.4x faster, 10-nearest 5-13% faster |
+| Crash safety | 38 server SIGKILLs + 9 Postgres crashes under load: **0 of 1.05M** acknowledged writes lost |
 
 
 ## Architecture

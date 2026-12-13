@@ -1,10 +1,3 @@
-{"bench":"postgis_verify","examples":[],"kind":"clustered-points","mean_results":38.857,"mismatches":0,"n":10000000,"queries":2000,"window":200.0,"workload":"bbox"}
-{"bench":"postgis_verify","examples":[],"kind":"clustered-points","mean_results":3476.456,"mismatches":0,"n":10000000,"queries":2000,"window":2000.0,"workload":"bbox"}
-{"bench":"postgis_verify","examples":[],"kind":"clustered-points","mean_results":25.0,"mismatches":0,"n":10000000,"queries":2000,"window":0.0,"workload":"knn"}
-{"bench":"postgis_verify","examples":[],"kind":"clustered-points","mean_results":117.225,"mismatches":0,"n":10000000,"queries":2000,"window":500.0,"workload":"intersects"}
-{"bench":"postgis_verify","examples":[],"kind":"clustered-points","mean_results":3852.287,"mismatches":0,"n":10000000,"queries":2000,"window":3000.0,"workload":"intersects"}
-{"bench":"postgis_verify","examples":[],"kind":"clustered-points","mean_results":68.483,"mismatches":0,"n":10000000,"queries":2000,"window":300.0,"workload":"within-distance"}
-{"bench":"postgis_verify","examples":[],"kind":"clustered-points","mean_results":2792.955,"mismatches":0,"n":10000000,"queries":2000,"window":2000.0,"workload":"within-distance"}
 {"bench":"postgis_verify","examples":[],"kind":"polygons","mean_results":6.905,"mismatches":0,"n":1000000,"queries":2000,"window":200.0,"workload":"bbox"}
 {"bench":"postgis_verify","examples":[],"kind":"polygons","mean_results":368.387,"mismatches":0,"n":1000000,"queries":2000,"window":2000.0,"workload":"bbox"}
 {"bench":"postgis_verify","examples":[],"kind":"polygons","mean_results":25.0,"mismatches":0,"n":1000000,"queries":2000,"window":0.0,"workload":"knn"}
@@ -12,3 +5,10 @@
 {"bench":"postgis_verify","examples":[],"kind":"polygons","mean_results":407.3035,"mismatches":0,"n":1000000,"queries":2000,"window":3000.0,"workload":"intersects"}
 {"bench":"postgis_verify","examples":[],"kind":"polygons","mean_results":10.3385,"mismatches":0,"n":1000000,"queries":2000,"window":300.0,"workload":"within-distance"}
 {"bench":"postgis_verify","examples":[],"kind":"polygons","mean_results":296.3615,"mismatches":0,"n":1000000,"queries":2000,"window":2000.0,"workload":"within-distance"}
+{"bench":"postgis_verify","examples":[],"kind":"clustered-points","mean_results":38.857,"mismatches":0,"n":10000000,"queries":2000,"window":200.0,"workload":"bbox"}
+{"bench":"postgis_verify","examples":[],"kind":"clustered-points","mean_results":3476.456,"mismatches":0,"n":10000000,"queries":2000,"window":2000.0,"workload":"bbox"}
+{"bench":"postgis_verify","examples":[],"kind":"clustered-points","mean_results":25.0,"mismatches":0,"n":10000000,"queries":2000,"window":0.0,"workload":"knn"}
+{"bench":"postgis_verify","examples":[],"kind":"clustered-points","mean_results":117.225,"mismatches":0,"n":10000000,"queries":2000,"window":500.0,"workload":"intersects"}
+{"bench":"postgis_verify","examples":[],"kind":"clustered-points","mean_results":3852.287,"mismatches":0,"n":10000000,"queries":2000,"window":3000.0,"workload":"intersects"}
+{"bench":"postgis_verify","examples":[],"kind":"clustered-points","mean_results":68.483,"mismatches":0,"n":10000000,"queries":2000,"window":300.0,"workload":"within-distance"}
+{"bench":"postgis_verify","examples":[],"kind":"clustered-points","mean_results":2792.955,"mismatches":0,"n":10000000,"queries":2000,"window":2000.0,"workload":"within-distance"}
