@@ -13,6 +13,7 @@ pub mod collection;
 pub mod feature;
 pub mod filter;
 mod ids;
+mod reclaim;
 pub mod storage;
 mod writer;
 
@@ -168,7 +169,9 @@ impl Engine {
         let (tx, rx) = mpsc::channel(config.queue_capacity.max(1));
         let (status_tx, status_rx) = watch::channel(Status::Loading);
         let shared = Arc::new(Shared { catalog: ArcSwap::from_pointee(Catalog::default()) });
-        let writer = Writer { storage, rx, shared: Arc::clone(&shared), status: status_tx, config: config.clone() };
+        let reclaimer = reclaim::Reclaimer::start()?;
+        let writer =
+            Writer { storage, rx, shared: Arc::clone(&shared), status: status_tx, config: config.clone(), reclaimer };
         std::thread::Builder::new().name("sdb-writer".into()).spawn(move || writer.run())?;
         Ok(Engine { shared, tx, status: status_rx, config: Arc::new(config) })
     }

@@ -35,10 +35,18 @@ pub struct LoadedCollection {
 
 /// The net effect of one group commit. Every `(collection, id)` appears at most once across
 /// `upserts` and `deletes`.
+///
+/// Rows are divided into `parts`: `upsert_parts[i]` and `delete_parts[i]` name the part of the
+/// i-th upsert and delete. Each atomic request lies entirely within one part, so a storage may
+/// commit different parts in separate transactions (in parallel) and still never apply half of
+/// an atomic request. A storage that commits everything in one transaction can ignore them.
 #[derive(Debug, Default)]
 pub struct CommitBatch {
     pub upserts: Vec<(u32, FeatureRef)>,
     pub deletes: Vec<(u32, Arc<str>)>,
+    pub upsert_parts: Vec<u32>,
+    pub delete_parts: Vec<u32>,
+    pub parts: u32,
     /// New `last_version` of every collection the batch touched.
     pub versions: Vec<(u32, u64)>,
 }

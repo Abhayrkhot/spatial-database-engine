@@ -42,7 +42,7 @@ fn feature(id: &str, g: Geometry, version: u64, props: Option<&str>) -> Arc<Feat
 #[tokio::test(flavor = "multi_thread")]
 async fn commit_and_load_roundtrip() {
     let Some(url) = scratch_db("roundtrip").await else { return };
-    let opts = PgOptions { load_parallelism: 4, min_rows_per_stream: 1000 };
+    let opts = PgOptions { load_parallelism: 4, commit_connections: 4, min_rows_per_stream: 1000 };
     let (mut s, _mon) = PgStorage::connect(&url, opts.clone()).await.unwrap();
     assert!(s.load().await.unwrap().is_empty());
     let a = s.create_collection("a", Some([0.0, 0.0, 10.0, 10.0])).await.unwrap();
@@ -57,8 +57,12 @@ async fn commit_and_load_roundtrip() {
     for i in 0..20_000u64 {
         let g = Geometry::Point(Point::new(i as f64 * 1e-3, 0.5));
         batch.upserts.push((a.id, feature(&format!("p{i}"), g, i + 1, Some(r#"{"i":1,"s":"x\"y"}"#))));
+        // Seven parts: the commit spreads over the four connections.
+        batch.upsert_parts.push((i % 7) as u32);
     }
     batch.upserts.push((b.id, feature("poly", poly.clone(), 1, None)));
+    batch.upsert_parts.push(3);
+    batch.parts = 7;
     batch.versions = vec![(a.id, 20_000), (b.id, 1)];
     s.commit(&batch).await.unwrap();
 
@@ -154,4 +158,32 @@ async fn engine_recovers_from_postgres() {
         let f = snap.get(id).unwrap();
         assert_eq!((&f.version, &f.geometry), (v, g));
     }
+}
+
+/// Once another engine has taken ownership (bumped the epoch), a stale engine's commits fail
+/// instead of writing.
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_owner_is_fenced_off() {
+    let Some(url) = scratch_db("fence").await else { return };
+    let opts = PgOptions { commit_connections: 3, ..PgOptions::default() };
+    let (mut s, _mon) = PgStorage::connect(&url, opts).await.unwrap();
+    let c = s.create_collection("c", None).await.unwrap();
+    let batch = |n: u64, v: u64| {
+        let mut b = CommitBatch::default();
+        for i in 0..n {
+            b.upserts.push((c.id, feature(&format!("f{i}"), Geometry::Point(Point::new(1.0, 2.0)), v, None)));
+            b.upsert_parts.push(i as u32);
+        }
+        b.parts = n as u32;
+        b.versions = vec![(c.id, v)];
+        b
+    };
+    s.commit(&batch(5_000, 1)).await.unwrap();
+    let (admin, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    admin.batch_execute("UPDATE sdb_owner SET epoch = epoch + 1").await.unwrap();
+    let err = s.commit(&batch(5_000, 2)).await.unwrap_err();
+    assert!(err.to_string().contains("fence"), "{err}");
+    let n: i64 = admin.query_one("SELECT count(*) FROM sdb_features WHERE version = 2", &[]).await.unwrap().get(0);
+    assert_eq!(n, 0, "a fenced commit wrote rows");
 }

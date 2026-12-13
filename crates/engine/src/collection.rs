@@ -85,16 +85,19 @@ pub struct QueryStats {
     pub refined: usize,
 }
 
-#[derive(Debug, Clone)]
-pub struct Hit {
-    pub feature: FeatureRef,
+/// A match. It borrows the feature from the snapshot rather than cloning its `Arc`: an atomic
+/// reference-count update per hit would make every reader write to shared cache lines, and on
+/// popular areas readers on different cores would contend for the same features.
+#[derive(Debug, Clone, Copy)]
+pub struct Hit<'a> {
+    pub feature: &'a FeatureRef,
     /// Set for distance queries.
     pub distance: Option<f64>,
 }
 
 #[derive(Debug, Default)]
-pub struct QueryResult {
-    pub hits: Vec<Hit>,
+pub struct QueryResult<'a> {
+    pub hits: Vec<Hit<'a>>,
     /// Matches counted (equals `hits.len()` unless `count_only`).
     pub count: usize,
     /// More matches may exist: the limit or the scan budget was reached.
@@ -183,7 +186,7 @@ impl CollectionState {
 
     /// Runs `q` against this snapshot. `max_scan` caps the index candidates examined, bounding
     /// the CPU a single query can use; hitting it sets `truncated`.
-    pub fn query(&self, q: &Query, max_scan: usize) -> QueryResult {
+    pub fn query<'a>(&'a self, q: &Query, max_scan: usize) -> QueryResult<'a> {
         let mut c = Collector::new(q, max_scan);
         match &q.spatial {
             Spatial::All => {
@@ -226,7 +229,7 @@ impl CollectionState {
         c.finish()
     }
 
-    fn nearest(&self, x: f64, y: f64, k: usize, max_distance: Option<f64>, c: &mut Collector<'_>) {
+    fn nearest<'a>(&'a self, x: f64, y: f64, k: usize, max_distance: Option<f64>, c: &mut Collector<'_, 'a>) {
         let max = max_distance.unwrap_or(f64::INFINITY);
         let filter = c.filter;
         let mut refined = 0usize;
@@ -254,7 +257,7 @@ impl CollectionState {
         }
     }
 
-    fn within_distance(&self, query: &Geometry, distance: f64, c: &mut Collector<'_>) {
+    fn within_distance<'a>(&'a self, query: &Geometry, distance: f64, c: &mut Collector<'_, 'a>) {
         if let Geometry::Point(p) = query {
             // Nearest-first traversal bounded by the distance: already sorted, no extra pass.
             let (x, y) = (p.x(), p.y());
@@ -313,18 +316,18 @@ impl CollectionState {
 }
 
 /// Accumulates results under the limit, the scan budget and the property filter.
-struct Collector<'q> {
+struct Collector<'q, 'a> {
     filter: Option<&'q Filter>,
     limit: usize,
     count_only: bool,
     max_scan: usize,
-    hits: Vec<Hit>,
+    hits: Vec<Hit<'a>>,
     count: usize,
     truncated: bool,
     stats: QueryStats,
 }
 
-impl<'q> Collector<'q> {
+impl<'q, 'a> Collector<'q, 'a> {
     fn new(q: &'q Query, max_scan: usize) -> Self {
         Collector {
             filter: q.filter.as_ref(),
@@ -342,7 +345,7 @@ impl<'q> Collector<'q> {
     #[inline]
     fn offer(
         &mut self,
-        f: &FeatureRef,
+        f: &'a FeatureRef,
         distance: Option<f64>,
         exact: impl FnOnce(&mut QueryStats) -> bool,
     ) -> ControlFlow<()> {
@@ -362,19 +365,19 @@ impl<'q> Collector<'q> {
 
     /// Records a match that passed every check.
     #[inline]
-    fn push(&mut self, f: &FeatureRef, distance: Option<f64>) -> ControlFlow<()> {
+    fn push(&mut self, f: &'a FeatureRef, distance: Option<f64>) -> ControlFlow<()> {
         if self.count == self.limit {
             self.truncated = true;
             return ControlFlow::Break(());
         }
         self.count += 1;
         if !self.count_only {
-            self.hits.push(Hit { feature: Arc::clone(f), distance });
+            self.hits.push(Hit { feature: f, distance });
         }
         ControlFlow::Continue(())
     }
 
-    fn finish(self) -> QueryResult {
+    fn finish(self) -> QueryResult<'a> {
         QueryResult { hits: self.hits, count: self.count, truncated: self.truncated, stats: self.stats }
     }
 }

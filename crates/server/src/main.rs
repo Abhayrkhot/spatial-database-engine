@@ -80,6 +80,9 @@ struct Args {
     /// Parallel Postgres streams used for recovery at startup.
     #[arg(long, env = "SDB_LOAD_PARALLELISM")]
     load_parallelism: Option<usize>,
+    /// Postgres connections a group commit is spread over.
+    #[arg(long, env = "SDB_COMMIT_CONNECTIONS")]
+    commit_connections: Option<usize>,
     /// Seconds to wait for in-flight requests on shutdown.
     #[arg(long, env = "SDB_SHUTDOWN_GRACE_SECS", default_value_t = 20)]
     shutdown_grace_secs: u64,
@@ -194,6 +197,9 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
             let mut opts = PgOptions::default();
             if let Some(p) = args.load_parallelism {
                 opts.load_parallelism = p.max(1);
+            }
+            if let Some(c) = args.commit_connections {
+                opts.commit_connections = c.max(1);
             }
             let (storage, monitor) = connect(url, opts, Duration::from_secs(args.connect_timeout_secs)).await?;
             (Engine::start(storage, config)?, Some(monitor))

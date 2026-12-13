@@ -28,6 +28,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{error, info, warn};
 
 use crate::collection::{CollectionInfo, CollectionState};
+use crate::reclaim::Reclaimer;
 use crate::storage::{CommitBatch, Storage, StorageError};
 use crate::{
     Catalog, Collection, EngineConfig, EngineError, OpResult, OpStatus, Precondition, Shared, Status, WriteOp,
@@ -71,13 +72,16 @@ pub(crate) struct Writer<S> {
     pub(crate) shared: Arc<Shared>,
     pub(crate) status: watch::Sender<Status>,
     pub(crate) config: EngineConfig,
+    pub(crate) reclaimer: Reclaimer,
 }
 
-/// One effect on storage, in application order.
+/// One effect on storage, in application order. `unit` identifies what must commit atomically:
+/// a whole atomic request, or a single operation of a non-atomic one.
 struct Effect {
     collection: u32,
     id: Arc<str>,
     value: Option<crate::FeatureRef>,
+    unit: u32,
 }
 
 type Working = HashMap<Arc<str>, (Arc<Collection>, CollectionState)>;
@@ -243,7 +247,7 @@ impl<S: Storage> Writer<S> {
         let mut group = vec![first];
         take_queued(&mut self.rx, &mut group, max_ops, pending);
         let mut current = prepare(&catalog, None, group);
-        let (storage, rx) = (&mut self.storage, &mut self.rx);
+        let (storage, rx, reclaimer) = (&mut self.storage, &mut self.rx, &self.reclaimer);
         loop {
             gauge!("sdb_write_queue_depth").set(rx.len() as f64);
             let commit = async {
@@ -271,7 +275,7 @@ impl<S: Storage> Writer<S> {
                 }
                 return Err(e.to_string());
             }
-            current.publish();
+            current.publish(reclaimer);
             match next {
                 Some(n) => current = n,
                 None => return Ok(()),
@@ -312,10 +316,10 @@ struct Prepared {
 
 impl Prepared {
     /// Publishes the new states and answers the requests. Call only after the commit.
-    fn publish(self) {
+    fn publish(self, reclaimer: &Reclaimer) {
         for (_, (collection, state)) in self.working {
             gauge!("sdb_features", "collection" => collection.meta.name.to_string()).set(state.len() as f64);
-            collection.state.store(Arc::new(state));
+            reclaimer.retire(collection.state.swap(Arc::new(state)));
         }
         counter!("sdb_write_ops_total").increment(self.ops as u64);
         counter!("sdb_write_requests_total").increment(self.replies.len() as u64);
@@ -334,16 +338,18 @@ fn prepare(catalog: &Catalog, base: Option<&Working>, group: Vec<Command>) -> Pr
     let mut effects: Vec<Effect> = Vec::new();
     let mut replies: Replies = Vec::with_capacity(group.len());
     let mut ops = 0usize;
+    let mut unit = 0u32;
     for cmd in group {
         let Command::Write { ops: batch, atomic, reply } = cmd else { continue };
         ops += batch.len();
         if atomic {
+            unit += 1;
             let mut scratch = working.clone();
             let mut local = Vec::with_capacity(batch.len());
             let mut results = Vec::with_capacity(batch.len());
             let mut failed = None;
             for (index, op) in batch.into_iter().enumerate() {
-                let r = apply(catalog, base, &mut scratch, op, &mut local);
+                let r = apply(catalog, base, &mut scratch, op, &mut local, unit);
                 if r.status.is_success() {
                     results.push(r);
                 } else {
@@ -360,7 +366,13 @@ fn prepare(catalog: &Catalog, base: Option<&Working>, group: Vec<Command>) -> Pr
                 Some(e) => replies.push((reply, Err(e))),
             }
         } else {
-            let results = batch.into_iter().map(|op| apply(catalog, base, &mut working, op, &mut effects)).collect();
+            let results = batch
+                .into_iter()
+                .map(|op| {
+                    unit += 1;
+                    apply(catalog, base, &mut working, op, &mut effects, unit)
+                })
+                .collect();
             replies.push((reply, Ok(results)));
         }
     }
@@ -389,7 +401,14 @@ fn check(cond: Precondition, existing: Option<&crate::FeatureRef>) -> Option<OpS
 }
 
 /// Applies one operation to the working state and records its storage effect.
-fn apply(catalog: &Catalog, base: Option<&Working>, working: &mut Working, op: WriteOp, effects: &mut Vec<Effect>) -> OpResult {
+fn apply(
+    catalog: &Catalog,
+    base: Option<&Working>,
+    working: &mut Working,
+    op: WriteOp,
+    effects: &mut Vec<Effect>,
+    unit: u32,
+) -> OpResult {
     let (name, id) = match &op {
         WriteOp::Upsert { collection, feature, .. } => (collection, &feature.id),
         WriteOp::Delete { collection, id, .. } => (collection, id),
@@ -422,7 +441,7 @@ fn apply(catalog: &Catalog, base: Option<&Working>, working: &mut Working, op: W
             }
             state.tree.insert(f.bbox, Arc::clone(&f));
             state.by_id.insert(Arc::clone(&f));
-            effects.push(Effect { collection: state.meta.id, id: Arc::clone(&id), value: Some(Arc::clone(&f)) });
+            effects.push(Effect { collection: state.meta.id, id: Arc::clone(&id), value: Some(Arc::clone(&f)), unit });
             let status = if existing.is_some() { OpStatus::Updated } else { OpStatus::Created };
             OpResult { id, status, version: Some(f.version), current_version: None }
         }
@@ -438,27 +457,60 @@ fn apply(catalog: &Catalog, base: Option<&Working>, working: &mut Working, op: W
             assert!(removed.is_some(), "index out of sync: {} missing from the R-tree", old.id);
             state.by_id.remove(&id);
             state.last_version += 1;
-            effects.push(Effect { collection: state.meta.id, id: Arc::clone(&id), value: None });
+            effects.push(Effect { collection: state.meta.id, id: Arc::clone(&id), value: None, unit });
             OpResult { id, status: OpStatus::Deleted, version: Some(state.last_version), current_version: None }
         }
     }
 }
 
-/// Collapses effects to the final state of each key.
+/// Collapses effects to the final state of each key and divides the rows into independently
+/// committable parts: units (atomic requests or single operations) that touch a common key are
+/// merged with union-find, so an atomic request never spans two parts.
 fn net_effect(effects: Vec<Effect>, working: &Working) -> CommitBatch {
-    let mut last: HashMap<(u32, Arc<str>), Option<crate::FeatureRef>> = HashMap::with_capacity(effects.len());
-    for e in effects {
-        last.insert((e.collection, e.id), e.value);
+    fn find(parent: &mut [u32], mut x: u32) -> u32 {
+        while parent[x as usize] != x {
+            let p = parent[x as usize];
+            parent[x as usize] = parent[p as usize];
+            x = p;
+        }
+        x
     }
-    let mut batch = CommitBatch::default();
-    for ((c, id), v) in last {
-        match v {
-            Some(f) => batch.upserts.push((c, f)),
-            None => batch.deletes.push((c, id)),
+    let units = effects.iter().map(|e| e.unit).max().unwrap_or(0) as usize + 1;
+    let mut parent: Vec<u32> = (0..units as u32).collect();
+    let mut last: HashMap<(u32, Arc<str>), (Option<crate::FeatureRef>, u32)> = HashMap::with_capacity(effects.len());
+    for e in effects {
+        match last.entry((e.collection, e.id)) {
+            Entry::Occupied(mut o) => {
+                let (a, b) = (find(&mut parent, o.get().1), find(&mut parent, e.unit));
+                parent[a as usize] = b;
+                o.insert((e.value, e.unit));
+            }
+            Entry::Vacant(v) => {
+                v.insert((e.value, e.unit));
+            }
         }
     }
+    // Number the components densely.
+    let mut part_of_root: HashMap<u32, u32> = HashMap::new();
+    let mut batch = CommitBatch::default();
+    for ((c, id), (v, unit)) in last {
+        let root = find(&mut parent, unit);
+        let next = part_of_root.len() as u32;
+        let part = *part_of_root.entry(root).or_insert(next);
+        match v {
+            Some(f) => {
+                batch.upserts.push((c, f));
+                batch.upsert_parts.push(part);
+            }
+            None => {
+                batch.deletes.push((c, id));
+                batch.delete_parts.push(part);
+            }
+        }
+    }
+    batch.parts = part_of_root.len() as u32;
     batch.versions = working.values().map(|(c, s)| (c.meta.id, s.last_version)).collect();
-    if batch.upserts.len() + batch.deletes.len() > 1_000_000 {
+    if batch.len() > 1_000_000 {
         warn!(rows = batch.len(), "very large commit");
     }
     batch

@@ -29,7 +29,14 @@ use tracing::{debug, info, warn};
 const WRITER_LOCK: i64 = 0x5344_425f_5752_4954; // "SDB_WRIT"
 const MIGRATION_LOCK: i64 = 0x5344_425f_4d49_4752; // "SDB_MIGR"
 
-const MIGRATIONS: &[(i32, &str)] = &[(1, include_str!("../migrations/0001_init.sql"))];
+const MIGRATIONS: &[(i32, &str)] = &[
+    (1, include_str!("../migrations/0001_init.sql")),
+    (2, include_str!("../migrations/0002_parallel_commit.sql")),
+];
+
+/// Batches smaller than this commit on one connection: below it, a parallel commit saves less
+/// than it costs.
+const PARALLEL_MIN_ROWS: usize = 2_048;
 
 fn other(context: &str, e: impl std::fmt::Display) -> StorageError {
     StorageError::Other(format!("{context}: {e}"))
@@ -46,11 +53,13 @@ impl ConnectionMonitor {
     }
 }
 
-/// Recovery tuning.
+/// Connection tuning.
 #[derive(Debug, Clone)]
 pub struct PgOptions {
     /// Parallel connections used to stream data at startup.
     pub load_parallelism: usize,
+    /// Connections a group commit is spread over (the first also holds the writer lock).
+    pub commit_connections: usize,
     /// Rows per page range below which a collection is read by a single stream.
     pub min_rows_per_stream: i64,
 }
@@ -58,20 +67,28 @@ pub struct PgOptions {
 impl Default for PgOptions {
     fn default() -> Self {
         let cores = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
-        PgOptions { load_parallelism: cores.clamp(1, 16), min_rows_per_stream: 50_000 }
+        PgOptions { load_parallelism: cores.clamp(1, 16), commit_connections: cores.clamp(1, 8), min_rows_per_stream: 50_000 }
     }
 }
 
 struct Statements {
+    fence: Statement,
     upsert: Statement,
     delete: Statement,
     versions: Statement,
 }
 
-pub struct PgStorage {
-    url: String,
+/// One commit connection and its prepared statements.
+struct Shard {
     client: Client,
     stmts: Statements,
+}
+
+pub struct PgStorage {
+    url: String,
+    /// `shards[0]` holds the writer lock and also runs DDL and recovery queries.
+    shards: Vec<Shard>,
+    epoch: i64,
     options: PgOptions,
 }
 
@@ -109,35 +126,54 @@ impl PgStorage {
             return Err(StorageError::Other("another engine process holds the writer lock on this database".into()));
         }
         migrate(&mut client).await?;
-        let upsert = client
-            .prepare(
-                "INSERT INTO sdb_features (collection_id, id, version, geometry, properties)
-                 SELECT c, i, v, g, p::jsonb
-                 FROM UNNEST($1::int4[], $2::text[], $3::int8[], $4::bytea[], $5::text[]) AS t(c, i, v, g, p)
-                 ON CONFLICT (collection_id, id) DO UPDATE
-                 SET version = EXCLUDED.version, geometry = EXCLUDED.geometry, properties = EXCLUDED.properties",
-            )
+        let epoch: i64 = client
+            .query_one("UPDATE sdb_owner SET epoch = epoch + 1 RETURNING epoch", &[])
             .await
-            .map_err(|e| other("prepare upsert", e))?;
-        let delete = client
-            .prepare(
-                "DELETE FROM sdb_features f USING UNNEST($1::int4[], $2::text[]) AS d(c, i)
-                 WHERE f.collection_id = d.c AND f.id = d.i",
-            )
-            .await
-            .map_err(|e| other("prepare delete", e))?;
-        let versions = client
-            .prepare(
-                "UPDATE sdb_collections c SET last_version = v.v
-                 FROM UNNEST($1::int4[], $2::int8[]) AS v(id, v) WHERE c.id = v.id",
-            )
-            .await
-            .map_err(|e| other("prepare versions", e))?;
-        Ok((
-            PgStorage { url: url.to_owned(), client, stmts: Statements { upsert, delete, versions }, options },
-            ConnectionMonitor(lost),
-        ))
+            .map_err(|e| other("take ownership", e))?
+            .get(0);
+        let mut shards = vec![Shard { stmts: prepare(&client).await?, client }];
+        for _ in 1..options.commit_connections.max(1) {
+            let (client, _lost) = connect_client(url).await?;
+            shards.push(Shard { stmts: prepare(&client).await?, client });
+        }
+        info!(epoch, commit_connections = shards.len(), "owning the database");
+        Ok((PgStorage { url: url.to_owned(), shards, epoch, options }, ConnectionMonitor(lost)))
     }
+
+    fn client(&self) -> &Client {
+        &self.shards[0].client
+    }
+}
+
+async fn prepare(client: &Client) -> Result<Statements, StorageError> {
+    let fence = client.prepare("SELECT sdb_fence($1)").await.map_err(|e| other("prepare fence", e))?;
+    let upsert = client
+        .prepare(
+            "INSERT INTO sdb_features (collection_id, id, version, geometry, properties)
+             SELECT c, i, v, g, p::jsonb
+             FROM UNNEST($1::int4[], $2::text[], $3::int8[], $4::bytea[], $5::text[]) AS t(c, i, v, g, p)
+             ON CONFLICT (collection_id, id) DO UPDATE
+             SET version = EXCLUDED.version, geometry = EXCLUDED.geometry, properties = EXCLUDED.properties",
+        )
+        .await
+        .map_err(|e| other("prepare upsert", e))?;
+    let delete = client
+        .prepare(
+            "DELETE FROM sdb_features f USING UNNEST($1::int4[], $2::text[]) AS d(c, i)
+             WHERE f.collection_id = d.c AND f.id = d.i",
+        )
+        .await
+        .map_err(|e| other("prepare delete", e))?;
+    let versions = client
+        .prepare(
+            "INSERT INTO sdb_versions (collection_id, shard, last_version)
+             SELECT c, $3, v FROM UNNEST($1::int4[], $2::int8[]) AS t(c, v)
+             ON CONFLICT (collection_id, shard) DO UPDATE
+             SET last_version = GREATEST(sdb_versions.last_version, EXCLUDED.last_version)",
+        )
+        .await
+        .map_err(|e| other("prepare versions", e))?;
+    Ok(Statements { fence, upsert, delete, versions })
 }
 
 async fn migrate(client: &mut Client) -> Result<(), StorageError> {
@@ -220,9 +256,11 @@ impl Storage for PgStorage {
     async fn load(&mut self) -> Result<Vec<LoadedCollection>, StorageError> {
         let started = Instant::now();
         let rows = self
-            .client
+            .client()
             .query(
-                "SELECT c.id, c.name, c.extent, c.last_version,
+                "SELECT c.id, c.name, c.extent,
+                        greatest(c.last_version, coalesce((SELECT max(v.last_version) FROM sdb_versions v
+                                                           WHERE v.collection_id = c.id), 0)),
                         (extract(epoch FROM c.created_at) * 1000)::int8,
                         pg_relation_size(format('sdb_features_%s', c.id)::regclass) / current_setting('block_size')::int8,
                         (SELECT reltuples::int8 FROM pg_class WHERE oid = format('sdb_features_%s', c.id)::regclass)
@@ -322,7 +360,8 @@ impl Storage for PgStorage {
         name: &str,
         extent: Option<[f64; 4]>,
     ) -> Result<CollectionMeta, StorageError> {
-        let tx = self.client.transaction().await.map_err(|e| other("create collection", e))?;
+        let client = &mut self.shards[0].client;
+        let tx = client.transaction().await.map_err(|e| other("create collection", e))?;
         let exists = tx
             .query_opt("SELECT 1 FROM sdb_collections WHERE name = $1", &[&name])
             .await
@@ -355,10 +394,14 @@ impl Storage for PgStorage {
 
     async fn drop_collection(&mut self, meta: &CollectionMeta) -> Result<(), StorageError> {
         let id = i32::try_from(meta.id).map_err(|e| other("collection id", e))?;
-        let tx = self.client.transaction().await.map_err(|e| other("drop collection", e))?;
+        let client = &mut self.shards[0].client;
+        let tx = client.transaction().await.map_err(|e| other("drop collection", e))?;
         tx.batch_execute(&format!("DROP TABLE IF EXISTS {}", partition(meta.id)))
             .await
             .map_err(|e| other("drop partition", e))?;
+        tx.execute("DELETE FROM sdb_versions WHERE collection_id = $1", &[&id])
+            .await
+            .map_err(|e| other("drop collection", e))?;
         tx.execute("DELETE FROM sdb_collections WHERE id = $1", &[&id])
             .await
             .map_err(|e| other("drop collection", e))?;
@@ -366,24 +409,37 @@ impl Storage for PgStorage {
     }
 
     async fn commit(&mut self, batch: &CommitBatch) -> Result<(), StorageError> {
-        let n = batch.upserts.len();
-        let mut uc = Vec::with_capacity(n);
-        let mut ui: Vec<&str> = Vec::with_capacity(n);
-        let mut uv = Vec::with_capacity(n);
-        let mut ug = Vec::with_capacity(n);
-        let mut up: Vec<Option<&str>> = Vec::with_capacity(n);
-        for (c, f) in &batch.upserts {
-            uc.push(i32::try_from(*c).map_err(|e| other("collection id", e))?);
-            ui.push(&f.id);
-            uv.push(i64::try_from(f.version).map_err(|e| other("version", e))?);
-            ug.push(sdb_geom::wkb::encode(&f.geometry));
-            up.push(f.properties.as_deref());
+        // Assign parts to connections: largest first, each to the least-loaded connection.
+        let shards = if batch.len() < PARALLEL_MIN_ROWS { 1 } else { self.shards.len() };
+        let parts = (batch.parts as usize).max(1);
+        let mut rows = vec![0usize; parts];
+        for &p in batch.upsert_parts.iter().chain(&batch.delete_parts) {
+            rows[p as usize] += 1;
         }
-        let mut dc = Vec::with_capacity(batch.deletes.len());
-        let mut di: Vec<&str> = Vec::with_capacity(batch.deletes.len());
-        for (c, id) in &batch.deletes {
-            dc.push(i32::try_from(*c).map_err(|e| other("collection id", e))?);
-            di.push(id);
+        let mut order: Vec<usize> = (0..parts).collect();
+        order.sort_unstable_by_key(|&p| std::cmp::Reverse(rows[p]));
+        let mut load = vec![0usize; shards];
+        let mut shard_of = vec![0usize; parts];
+        for p in order {
+            let s = (0..shards).min_by_key(|&s| load[s]).unwrap_or(0);
+            shard_of[p] = s;
+            load[s] += rows[p];
+        }
+        let part = |parts: &[u32], i: usize| parts.get(i).map_or(0, |&p| shard_of[p as usize]);
+
+        let mut work: Vec<ShardRows<'_>> = (0..shards).map(|_| ShardRows::default()).collect();
+        for (i, (c, f)) in batch.upserts.iter().enumerate() {
+            let w = &mut work[part(&batch.upsert_parts, i)];
+            w.uc.push(i32::try_from(*c).map_err(|e| other("collection id", e))?);
+            w.ui.push(&f.id);
+            w.uv.push(i64::try_from(f.version).map_err(|e| other("version", e))?);
+            w.ug.push(sdb_geom::wkb::encode(&f.geometry));
+            w.up.push(f.properties.as_deref());
+        }
+        for (i, (c, id)) in batch.deletes.iter().enumerate() {
+            let w = &mut work[part(&batch.delete_parts, i)];
+            w.dc.push(i32::try_from(*c).map_err(|e| other("collection id", e))?);
+            w.di.push(id);
         }
         let mut vc = Vec::with_capacity(batch.versions.len());
         let mut vv = Vec::with_capacity(batch.versions.len());
@@ -392,28 +448,65 @@ impl Storage for PgStorage {
             vv.push(i64::try_from(*v).map_err(|e| other("version", e))?);
         }
 
-        // One round trip: every message is queued before the first response is read. If a
-        // statement fails, Postgres aborts the transaction and answers COMMIT with ROLLBACK;
-        // the error is returned and the engine stops, so nothing half-applied is published.
-        let c = &self.client;
-        let begin = c.batch_execute("BEGIN");
-        let upsert = async {
-            if n > 0 { c.execute(&self.stmts.upsert, &[&uc, &ui, &uv, &ug, &up]).await.map(|_| ()) } else { Ok(()) }
-        };
-        let delete = async {
-            if !dc.is_empty() { c.execute(&self.stmts.delete, &[&dc, &di]).await.map(|_| ()) } else { Ok(()) }
-        };
-        let versions = async {
-            if !vc.is_empty() { c.execute(&self.stmts.versions, &[&vc, &vv]).await.map(|_| ()) } else { Ok(()) }
-        };
-        let commit = c.batch_execute("COMMIT");
-        let (b, u, d, v, cm) = futures::join!(begin, upsert, delete, versions, commit);
-        for (what, r) in [("begin", b), ("upsert", u), ("delete", d), ("versions", v), ("commit", cm)] {
-            if let Err(e) = r {
-                warn!(error = %e, stage = what, "commit failed");
-                return Err(other(what, e));
-            }
+        let epoch = self.epoch;
+        let (vc, vv) = (&vc, &vv);
+        let txns = self.shards.iter().zip(work.iter()).enumerate().filter(|(_, (_, w))| !w.is_empty()).map(
+            |(n, (shard, w))| async move {
+                let n = i32::try_from(n).map_err(|e| other("shard", e))?;
+                shard_txn(shard, w, epoch, n, vc, vv).await
+            },
+        );
+        for r in futures::future::join_all(txns).await {
+            r?;
         }
         Ok(())
     }
+}
+
+/// The rows one connection commits, as parallel arrays for `UNNEST`.
+#[derive(Default)]
+struct ShardRows<'a> {
+    uc: Vec<i32>,
+    ui: Vec<&'a str>,
+    uv: Vec<i64>,
+    ug: Vec<Vec<u8>>,
+    up: Vec<Option<&'a str>>,
+    dc: Vec<i32>,
+    di: Vec<&'a str>,
+}
+
+impl ShardRows<'_> {
+    fn is_empty(&self) -> bool {
+        self.uc.is_empty() && self.dc.is_empty()
+    }
+}
+
+/// One transaction as a single pipelined round trip: every message is queued before the first
+/// response is read. If any statement fails, Postgres aborts the transaction and answers COMMIT
+/// with ROLLBACK; the error is returned and the engine stops (crash-only).
+async fn shard_txn(
+    shard: &Shard,
+    w: &ShardRows<'_>,
+    epoch: i64,
+    n: i32,
+    vc: &[i32],
+    vv: &[i64],
+) -> Result<(), StorageError> {
+    let (c, st) = (&shard.client, &shard.stmts);
+    let begin = c.batch_execute("BEGIN");
+    let fence = async { c.execute(&st.fence, &[&epoch]).await };
+    let upsert = async {
+        if w.uc.is_empty() { Ok(0) } else { c.execute(&st.upsert, &[&w.uc, &w.ui, &w.uv, &w.ug, &w.up]).await }
+    };
+    let delete = async { if w.dc.is_empty() { Ok(0) } else { c.execute(&st.delete, &[&w.dc, &w.di]).await } };
+    let versions = async { if vc.is_empty() { Ok(0) } else { c.execute(&st.versions, &[&vc, &vv, &n]).await } };
+    let commit = c.batch_execute("COMMIT");
+    let (b, f, u, d, v, cm) = futures::join!(begin, fence, upsert, delete, versions, commit);
+    for (stage, r) in [("begin", b), ("fence", f.map(|_| ())), ("upsert", u.map(|_| ())), ("delete", d.map(|_| ())), ("versions", v.map(|_| ())), ("commit", cm)] {
+        if let Err(e) = r {
+            warn!(error = %e, stage, shard = n, "commit failed");
+            return Err(other(stage, e));
+        }
+    }
+    Ok(())
 }

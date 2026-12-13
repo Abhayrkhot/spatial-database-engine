@@ -475,7 +475,7 @@ async fn run(s: &AppState, name: &str, q: Query, output: Output) -> ApiResult<Re
     })
 }
 
-fn render(r: &QueryResult, output: Output) -> Vec<u8> {
+fn render(r: &QueryResult<'_>, output: Output) -> Vec<u8> {
     use sdb_geom::geojson::{write_json_string, write_number, write_u64};
     let mut out = Vec::with_capacity(match output {
         Output::Features => 64 + r.hits.len() * 160,
