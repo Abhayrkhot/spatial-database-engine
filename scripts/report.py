@@ -99,7 +99,7 @@ def grouped(records, key):
 
 def http_rows(records, label):
     rows = {}
-    for k, rs in grouped(records, lambda r: (r["workload"], r.get("window"), r["output"])).items():
+    for k, rs in grouped(records, lambda r: (r["kind"], r["workload"], r.get("window"), r["output"])).items():
         rows[k] = {
             "qps": med([r["qps"] for r in rs]),
             "p50": med([r["latency"]["p50_us"] for r in rs]),
@@ -112,7 +112,7 @@ def http_rows(records, label):
 
 
 def describe(k):
-    workload, window, output = k
+    workload, window, output = k[-3:]
     w = {"bbox": f"window {window:.0f}", "knn": "10-NN", "intersects": f"intersects polygon ~{window:.0f}",
          "within-distance": f"within {window / 2:.0f}", "get": "get by id"}.get(workload, workload)
     return f"{w} ({output})"
@@ -122,15 +122,40 @@ def http_section():
     ours = http_rows([r for r in load("http") if r["bench"] == "http_query"], "sdbd")
     pg = http_rows([r for r in load("postgis") if r["bench"] == "postgis_query"], "postgis")
     rows = []
-    for k, o in sorted(ours.items(), key=lambda kv: (kv[0][0], kv[0][1] or 0, kv[0][2])):
+    for k, o in sorted(ours.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2] or 0, kv[0][3])):
         p = pg.get(k)
         rows.append([
-            describe(k), fmt_n(o["qps"]), fmt_us(o["p50"]), fmt_us(o["p99"]), fmt_us(o["p999"]),
+            k[0], describe(k), fmt_n(o["qps"]), fmt_us(o["p50"]), fmt_us(o["p99"]), fmt_us(o["p999"]),
             fmt_n(p["qps"]) if p else "-", fmt_us(p["p99"]) if p else "-",
             f'{o["qps"] / p["qps"]:.1f}x' if p and p["qps"] else "-", o["runs"],
         ])
-    return table(["query", "sdbd req/s", "p50", "p99", "p99.9", "PostGIS req/s", "PostGIS p99", "throughput ratio",
+    return table(["data", "query", "sdbd req/s", "p50", "p99", "p99.9", "PostGIS req/s", "PostGIS p99", "throughput ratio",
                   "runs"], rows)
+
+
+def sweep_section():
+    recs = load("sweep")
+    if not recs:
+        return "(not run)"
+    best = {}
+    rows = []
+    for k, rs in grouped(recs, lambda r: (r["workload"], r.get("window"), r["output"], r["conns"])).items():
+        o = [r for r in rs if r["bench"] == "http_query"]
+        p = [r for r in rs if r["bench"] == "postgis_query"]
+        rows.append([describe(k[:3]), k[3], fmt_n(med([r["qps"] for r in o])), fmt_us(med([r["latency"]["p99_us"] for r in o])),
+                     fmt_n(med([r["qps"] for r in p])), fmt_us(med([r["latency"]["p99_us"] for r in p]))])
+        for sys_, rr in (("sdbd", o), ("postgis", p)):
+            q = med([r["qps"] for r in rr])
+            if q and q > best.get((k[:3], sys_), (0, 0))[0]:
+                best[(k[:3], sys_)] = (q, k[3])
+    rows.sort(key=lambda r: (r[0], r[1]))
+    summary = []
+    for q in sorted({k for (k, _) in best}):
+        (a, ca), (b, cb) = best.get((q, "sdbd"), (0, 0)), best.get((q, "postgis"), (0, 1))
+        summary.append([describe(q), f"{fmt_n(a)} @ {ca}", f"{fmt_n(b)} @ {cb}", f"{a / b:.1f}x" if b else "-"])
+    return (table(["query", "clients", "sdbd req/s", "sdbd p99", "PostGIS req/s", "PostGIS p99"], rows)
+            + "\n\nBest of each system (peak throughput and the client count that reached it):\n\n"
+            + table(["query", "sdbd best", "PostGIS best", "ratio"], summary))
 
 
 def other_sections():
@@ -161,8 +186,8 @@ def other_sections():
     ver = [r for r in load("verify") if r["bench"] == "postgis_verify"]
     if ver:
         out.append("### Agreement with PostGIS\n\n" + table(
-            ["query", "queries", "avg results", "mismatches"],
-            [[describe((r["workload"], r["window"], "ids")).replace(" (ids)", ""), r["queries"],
+            ["data", "query", "queries", "avg results", "mismatches"],
+            [[r["kind"], describe((r["workload"], r["window"], "ids")).replace(" (ids)", ""), r["queries"],
               f'{r["mean_results"]:.1f}', r["mismatches"]] for r in ver]))
     chaos = load("chaos")
     if chaos:
@@ -184,6 +209,7 @@ def main():
         ("Index vs linear scan (in process)", index_section),
         ("Read scaling (in process)", scaling_section),
         ("HTTP throughput and latency vs PostGIS", http_section),
+        ("Concurrency sweep", sweep_section),
     ]
     for title, f in sections:
         print(f"### {title}\n")

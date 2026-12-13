@@ -67,7 +67,17 @@ fn bench(c: &mut Criterion) {
         g.finish();
 
         let mut g = c.benchmark_group(format!("knn_10/{n}"));
+        // The bounded search is what the engine runs for k-NN queries; the incremental iterator
+        // (used for distance-bounded, nearest-first scans) is shown for reference.
         g.bench_function("sdb", |b| {
+            let mut i = 0;
+            b.iter(|| {
+                i = (i + 1) % probes.len();
+                let (x, y) = probes[i];
+                black_box(ours.nearest_k(x, y, 10).len())
+            })
+        });
+        g.bench_function("sdb_incremental", |b| {
             let mut i = 0;
             b.iter(|| {
                 i = (i + 1) % probes.len();

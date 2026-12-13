@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Benchmark phases. Results append to results/raw/<phase>.jsonl; scripts/report.py renders
 # docs/RESULTS.md from them.
-#   scripts/bench.sh index | scaling | ingest | recovery | http | postgis | verify | mixed
+#   scripts/bench.sh index | scaling | ingest | recovery | http | postgis | pgload | compare | verify | mixed
 # CPU layout on the 12th-gen i7 box: P-core threads 0-11, E-cores 12-19. The server gets
 # SERVER_CPUS, the load generator CLIENT_CPUS, and the PostGIS run pins Postgres to
 # SERVER_CPUS too, so both systems get the same cores.
@@ -76,9 +76,57 @@ print(json.dumps(rec))" >> results/raw/recovery.jsonl
       done
     done
     docker update --cpuset-cpus 0-19 sdb-pg >/dev/null ;;
+  pgload)
+    dev "$CLIENT_CPUS" "target/release/sdb-postgis --kind $KIND --out results/raw/postgis.jsonl load --n $N" ;;
+  compare)
+    # sdbd and PostGIS on the same pinned cores, measured back to back for every workload and
+    # interleaved over RUNS rounds, so background load on the shared machine hits both alike.
+    server
+    docker update --cpuset-cpus "$SERVER_CPUS" sdb-pg >/dev/null
+    for run in $(seq "$RUNS"); do
+      for spec in "bbox 100 ids" "bbox 1000 ids" "bbox 1000 features" "knn 0 ids" "knn 0 features" "intersects 1000 ids" "within-distance 1000 ids" "get 0 features"; do
+        set -- $spec
+        w=${2/#0/1000}
+        dev "$CLIENT_CPUS" "target/release/sdb-load --kind $KIND --client-threads 6 --out results/raw/http.jsonl query --workload $1 --window $w --output $3 --n $N --conns $CONNS --seconds $SECS"
+        dev "$CLIENT_CPUS" "target/release/sdb-postgis --kind $KIND --client-threads 6 --out results/raw/postgis.jsonl query --workload $1 --window $w --output $3 --n $N --conns $CONNS --seconds $SECS"
+      done
+    done
+    docker update --cpuset-cpus 0-19 sdb-pg >/dev/null
+    scripts/sdbd.sh stop ;;
+  sweep)
+    # Throughput at several client concurrencies, so each system is compared at its best.
+    server
+    docker update --cpuset-cpus "$SERVER_CPUS" sdb-pg >/dev/null
+    for spec in "bbox 100 ids" "knn 0 ids" "bbox 1000 ids"; do
+      set -- $spec
+      w=${2/#0/1000}
+      for c in 8 16 32 64 128; do
+        dev "$CLIENT_CPUS" "target/release/sdb-load --kind $KIND --client-threads 6 --out results/raw/sweep.jsonl query --workload $1 --window $w --output $3 --n $N --conns $c --seconds 10"
+        dev "$CLIENT_CPUS" "target/release/sdb-postgis --kind $KIND --client-threads 6 --out results/raw/sweep.jsonl query --workload $1 --window $w --output $3 --n $N --conns $c --seconds 10"
+      done
+    done
+    docker update --cpuset-cpus 0-19 sdb-pg >/dev/null
+    scripts/sdbd.sh stop ;;
+  polygons)
+    # 1M polygons in both systems: agreement on exact predicates and distances, then one
+    # interleaved comparison round on polygon workloads.
+    PN="${PN:-1000000}"
+    server
+    dev "$CLIENT_CPUS" "target/release/sdb-load --kind polygons --collection poly --client-threads 4 --out results/raw/ingest.jsonl ingest --n $PN --batch 2000 --conns 16 --fresh"
+    dev "$CLIENT_CPUS" "target/release/sdb-postgis --kind polygons --table poly --out results/raw/postgis.jsonl load --n $PN"
+    dev "$CLIENT_CPUS" "target/release/sdb-postgis --kind polygons --table poly --out results/raw/verify.jsonl verify --collection poly --n $PN --queries ${QUERIES:-2000}"
+    docker update --cpuset-cpus "$SERVER_CPUS" sdb-pg >/dev/null
+    for spec in "bbox 1000 ids" "knn 0 ids" "intersects 1000 ids" "within-distance 1000 ids"; do
+      set -- $spec
+      w=${2/#0/1000}
+      dev "$CLIENT_CPUS" "target/release/sdb-load --kind polygons --collection poly --client-threads 6 --out results/raw/http.jsonl query --workload $1 --window $w --output $3 --n $PN --conns $CONNS --seconds $SECS"
+      dev "$CLIENT_CPUS" "target/release/sdb-postgis --kind polygons --table poly --client-threads 6 --out results/raw/postgis.jsonl query --workload $1 --window $w --output $3 --n $PN --conns $CONNS --seconds $SECS"
+    done
+    docker update --cpuset-cpus 0-19 sdb-pg >/dev/null
+    scripts/sdbd.sh stop ;;
   verify)
     server
     dev "$CLIENT_CPUS" "target/release/sdb-postgis --kind $KIND --out results/raw/verify.jsonl verify --n $N --queries ${QUERIES:-2000}"
     scripts/sdbd.sh stop ;;
-  *) echo "usage: $0 index|scaling|ingest|recovery|http|mixed|postgis|verify" >&2; exit 2 ;;
+  *) echo "usage: $0 index|scaling|ingest|recovery|http|mixed|postgis|pgload|compare|verify" >&2; exit 2 ;;
 esac
