@@ -56,25 +56,23 @@ async fn commit_and_load_roundtrip() {
     let mut batch = CommitBatch::default();
     for i in 0..20_000u64 {
         let g = Geometry::Point(Point::new(i as f64 * 1e-3, 0.5));
-        batch.upserts.push((a.id, feature(&format!("p{i}"), g, i + 1, Some(r#"{"i":1,"s":"x\"y"}"#))));
         // Seven parts: the commit spreads over the four connections.
-        batch.upsert_parts.push((i % 7) as u32);
+        batch.upsert(a.id, feature(&format!("p{i}"), g, i + 1, Some(r#"{"i":1,"s":"x\"y"}"#)), false, (i % 7) as u32);
     }
-    batch.upserts.push((b.id, feature("poly", poly.clone(), 1, None)));
-    batch.upsert_parts.push(3);
+    batch.upsert(b.id, feature("poly", poly.clone(), 1, None), false, 3);
     batch.parts = 7;
     batch.versions = vec![(a.id, 20_000), (b.id, 1)];
     s.commit(&batch).await.unwrap();
 
     let mut batch = CommitBatch::default();
-    batch.deletes.push((a.id, "p0".into()));
-    batch.upserts.push((a.id, feature("p1", Geometry::Point(Point::new(9.0, 9.0)), 20_002, None)));
+    batch.delete(a.id, "p0".into(), 0);
+    batch.upsert(a.id, feature("p1", Geometry::Point(Point::new(9.0, 9.0)), 20_002, None), true, 0);
     batch.versions = vec![(a.id, 20_002)];
     s.commit(&batch).await.unwrap();
     s.drop_collection(&b).await.unwrap();
     let c = s.create_collection("c", None).await.unwrap();
     let mut batch = CommitBatch::default();
-    batch.upserts.push((c.id, feature("poly", poly.clone(), 1, None)));
+    batch.upsert(c.id, feature("poly", poly.clone(), 1, None), false, 0);
     batch.versions = vec![(c.id, 1)];
     s.commit(&batch).await.unwrap();
     drop(s);
@@ -171,8 +169,7 @@ async fn stale_owner_is_fenced_off() {
     let batch = |n: u64, v: u64| {
         let mut b = CommitBatch::default();
         for i in 0..n {
-            b.upserts.push((c.id, feature(&format!("f{i}"), Geometry::Point(Point::new(1.0, 2.0)), v, None)));
-            b.upsert_parts.push(i as u32);
+            b.upsert(c.id, feature(&format!("f{i}"), Geometry::Point(Point::new(1.0, 2.0)), v, None), v > 1, i as u32);
         }
         b.parts = n as u32;
         b.versions = vec![(c.id, v)];
@@ -186,4 +183,53 @@ async fn stale_owner_is_fenced_off() {
     assert!(err.to_string().contains("fence"), "{err}");
     let n: i64 = admin.query_one("SELECT count(*) FROM sdb_features WHERE version = 2", &[]).await.unwrap().get(0);
     assert_eq!(n, 0, "a fenced commit wrote rows");
+}
+
+/// A commit that disagrees with the stored rows (an insert of an existing row, an update or
+/// delete of a missing one) fails as a whole and writes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn out_of_sync_commits_are_refused() {
+    let Some(url) = scratch_db("sync").await else { return };
+    let opts = PgOptions { commit_connections: 2, ..PgOptions::default() };
+    let (mut s, _mon) = PgStorage::connect(&url, opts).await.unwrap();
+    let c = s.create_collection("c", None).await.unwrap();
+    let pt = || Geometry::Point(Point::new(1.0, 2.0));
+    let mut b = CommitBatch::default();
+    b.upsert(c.id, feature("a", pt(), 1, None), false, 0);
+    b.upsert(c.id, feature("b", pt(), 2, None), false, 0);
+    b.versions = vec![(c.id, 2)];
+    s.commit(&b).await.unwrap();
+
+    let bad: [(&str, CommitBatch); 3] = [
+        ("insert", {
+            let mut b = CommitBatch::default();
+            b.upsert(c.id, feature("new", pt(), 3, None), false, 0);
+            b.upsert(c.id, feature("a", pt(), 4, None), false, 0);
+            b
+        }),
+        ("update", {
+            let mut b = CommitBatch::default();
+            b.upsert(c.id, feature("a", pt(), 3, None), true, 0);
+            b.upsert(c.id, feature("missing", pt(), 4, None), true, 0);
+            b
+        }),
+        ("delete", {
+            let mut b = CommitBatch::default();
+            b.delete(c.id, "b".into(), 0);
+            b.delete(c.id, "missing".into(), 0);
+            b
+        }),
+    ];
+    for (what, mut b) in bad {
+        b.versions = vec![(c.id, 4)];
+        let err = s.commit(&b).await.expect_err(what);
+        assert!(err.to_string().contains(what), "{what}: {err}");
+    }
+    drop(s);
+    let (mut s, _mon) = PgStorage::connect(&url, PgOptions::default()).await.unwrap();
+    let loaded = s.load().await.unwrap();
+    let mut got: Vec<(String, u64)> = loaded[0].features.iter().map(|f| (f.id.to_string(), f.version)).collect();
+    got.sort();
+    assert_eq!(got, [("a".to_owned(), 1), ("b".to_owned(), 2)]);
+    assert_eq!(loaded[0].last_version, 2);
 }

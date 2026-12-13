@@ -6,12 +6,15 @@
 //! into one transaction. Per group:
 //!
 //! 1. clone the touched collections' published states (O(1), persistent structures),
-//! 2. apply each request to the clones, checking preconditions; an atomic request applies to
-//!    a scratch clone that is kept only if every operation succeeds,
-//! 3. commit the net effect to storage in one transaction, while the next group is already
+//! 2. resolve each request in order against the clones plus a small overlay of the ids this
+//!    group already changed, checking preconditions and assigning versions; an atomic request
+//!    that fails is undone from an undo log,
+//! 3. apply the group's net changes to the R-tree and the id index in one parallel pass
+//!    (batch insertion into disjoint subtrees, one task per id-index shard),
+//! 4. commit the net effect to storage in one transaction, while the next group is already
 //!    being applied in memory on top of this one (pipelining hides the CPU work behind the
 //!    commit round trip),
-//! 4. publish the new states (one atomic pointer swap per collection) and reply.
+//! 5. publish the new states (one atomic pointer swap per collection) and reply.
 //!
 //! A storage failure leaves the outcome of the commit unknown. The writer then fails every
 //! pending request and stops; the process restarts and recovers from storage (crash-only).
@@ -82,9 +85,96 @@ struct Effect {
     id: Arc<str>,
     value: Option<crate::FeatureRef>,
     unit: u32,
+    /// Whether storage held the row before this group (meaningful on a key's first effect).
+    stored: bool,
 }
 
 type Working = HashMap<Arc<str>, (Arc<Collection>, CollectionState)>;
+
+/// A collection while a group is being resolved: its state at the start of the group plus
+/// the latest value of every id the group has changed so far (`None`: deleted). The tree and
+/// id index are brought up to date once, in [`Staged::flush`].
+struct Staged {
+    collection: Arc<Collection>,
+    state: CollectionState,
+    overlay: HashMap<Arc<str>, Option<crate::FeatureRef>>,
+}
+
+impl Staged {
+    fn current(&self, id: &str) -> Option<&crate::FeatureRef> {
+        match self.overlay.get(id) {
+            Some(v) => v.as_ref(),
+            None => self.state.by_id.get(id),
+        }
+    }
+
+    /// Applies the overlay: removes replaced and deleted features from the tree and inserts the
+    /// new ones in one batch, while the id index is updated shard by shard in parallel.
+    fn flush(self) -> (Arc<Collection>, CollectionState) {
+        let Staged { collection, mut state, overlay } = self;
+        let mut removes: Vec<crate::FeatureRef> = Vec::new();
+        let mut inserts = Vec::with_capacity(overlay.len());
+        let mut changes = Vec::with_capacity(overlay.len());
+        for (id, new) in overlay {
+            if let Some(old) = state.by_id.get(&id) {
+                removes.push(Arc::clone(old));
+            }
+            if let Some(f) = &new {
+                inserts.push((f.bbox, Arc::clone(f)));
+            }
+            changes.push((id, new));
+        }
+        let CollectionState { tree, by_id, .. } = &mut state;
+        rayon::join(
+            || {
+                for old in &removes {
+                    let removed = tree.remove(&old.bbox, |x| Arc::ptr_eq(x, old));
+                    assert!(removed.is_some(), "index out of sync: {} missing from the R-tree", old.id);
+                }
+                tree.insert_batch(inserts);
+            },
+            || by_id.apply(changes),
+        );
+        (collection, state)
+    }
+}
+
+type Staging = HashMap<Arc<str>, Staged>;
+
+/// An overlay value: the feature an id now maps to, or `None` once deleted.
+type Value = Option<crate::FeatureRef>;
+
+/// What an atomic request changed, so a failure can put it back.
+#[derive(Default)]
+struct Undo {
+    /// (collection, id, overlay entry before the change)
+    overlay: Vec<(Arc<str>, Arc<str>, Option<Value>)>,
+    /// (collection, last version before the change)
+    versions: Vec<(Arc<str>, u64)>,
+    /// Collections first staged by the request.
+    created: Vec<Arc<str>>,
+}
+
+impl Undo {
+    fn rollback(self, staging: &mut Staging) {
+        for (c, id, before) in self.overlay.into_iter().rev() {
+            if let Some(s) = staging.get_mut(&c) {
+                match before {
+                    Some(v) => drop(s.overlay.insert(id, v)),
+                    None => drop(s.overlay.remove(&id)),
+                }
+            }
+        }
+        for (c, v) in self.versions.into_iter().rev() {
+            if let Some(s) = staging.get_mut(&c) {
+                s.state.last_version = v;
+            }
+        }
+        for c in self.created {
+            staging.remove(&c);
+        }
+    }
+}
 
 impl<S: Storage> Writer<S> {
     pub(crate) fn run(self) {
@@ -260,12 +350,22 @@ impl<S: Storage> Writer<S> {
                 histogram!("sdb_commit_rows").record(current.batch.len() as f64);
                 r
             };
+            // The next group is applied on a blocking-pool thread, so this thread keeps driving
+            // the commit's I/O instead of waiting for the apply to finish.
             let next = async {
                 let mut group = Vec::new();
                 if pending.is_none() {
                     take_queued(rx, &mut group, max_ops, pending);
                 }
-                (!group.is_empty()).then(|| prepare(&catalog, Some(&current.working), group))
+                if group.is_empty() {
+                    return None;
+                }
+                let (catalog, base) = (Arc::clone(&catalog), current.working.clone());
+                match tokio::task::spawn_blocking(move || prepare(&catalog, Some(&base), group)).await {
+                    Ok(p) => Some(p),
+                    // Crash-only: a bug in the apply takes the writer down like it would inline.
+                    Err(e) => std::panic::resume_unwind(e.into_panic()),
+                }
             };
             let (committed, next) = tokio::join!(commit, next);
             if let Err(e) = committed {
@@ -339,7 +439,7 @@ impl Prepared {
 /// group's states) when it has them, else from their published state.
 fn prepare(catalog: &Catalog, base: Option<&Working>, group: Vec<Command>) -> Prepared {
     let started = Instant::now();
-    let mut working: Working = HashMap::new();
+    let mut staging: Staging = HashMap::new();
     let mut effects: Vec<Effect> = Vec::new();
     let mut replies: Replies = Vec::with_capacity(group.len());
     let mut ops = 0usize;
@@ -349,12 +449,12 @@ fn prepare(catalog: &Catalog, base: Option<&Working>, group: Vec<Command>) -> Pr
         ops += batch.len();
         if atomic {
             unit += 1;
-            let mut scratch = working.clone();
+            let mut undo = Undo::default();
             let mut local = Vec::with_capacity(batch.len());
             let mut results = Vec::with_capacity(batch.len());
             let mut failed = None;
             for (index, op) in batch.into_iter().enumerate() {
-                let r = apply(catalog, base, &mut scratch, op, &mut local, unit);
+                let r = apply(catalog, base, &mut staging, op, &mut local, unit, Some(&mut undo));
                 if r.status.is_success() {
                     results.push(r);
                 } else {
@@ -364,24 +464,28 @@ fn prepare(catalog: &Catalog, base: Option<&Working>, group: Vec<Command>) -> Pr
             }
             match failed {
                 None => {
-                    working = scratch;
                     effects.extend(local);
                     replies.push((reply, Ok(results)));
                 }
-                Some(e) => replies.push((reply, Err(e))),
+                Some(e) => {
+                    undo.rollback(&mut staging);
+                    replies.push((reply, Err(e)));
+                }
             }
         } else {
             let results = batch
                 .into_iter()
                 .map(|op| {
                     unit += 1;
-                    apply(catalog, base, &mut working, op, &mut effects, unit)
+                    apply(catalog, base, &mut staging, op, &mut effects, unit, None)
                 })
                 .collect();
             replies.push((reply, Ok(results)));
         }
     }
+    let working: Working = staging.into_iter().map(|(name, s)| (name, s.flush())).collect();
     let batch = if effects.is_empty() { CommitBatch::default() } else { net_effect(effects, &working) };
+    histogram!("sdb_apply_seconds").record(started.elapsed().as_secs_f64());
     Prepared { working, batch, replies, ops, started }
 }
 
@@ -405,67 +509,68 @@ fn check(cond: Precondition, existing: Option<&crate::FeatureRef>) -> Option<OpS
     }
 }
 
-/// Applies one operation to the working state and records its storage effect.
+/// Resolves one operation against the staged state and records its storage effect.
 fn apply(
     catalog: &Catalog,
     base: Option<&Working>,
-    working: &mut Working,
+    staging: &mut Staging,
     op: WriteOp,
     effects: &mut Vec<Effect>,
     unit: u32,
+    mut undo: Option<&mut Undo>,
 ) -> OpResult {
     let (name, id) = match &op {
-        WriteOp::Upsert { collection, feature, .. } => (collection, &feature.id),
-        WriteOp::Delete { collection, id, .. } => (collection, id),
+        WriteOp::Upsert { collection, feature, .. } => (Arc::clone(collection), Arc::clone(&feature.id)),
+        WriteOp::Delete { collection, id, .. } => (Arc::clone(collection), Arc::clone(id)),
     };
-    let id = Arc::clone(id);
-    let state = match working.entry(Arc::clone(name)) {
-        Entry::Occupied(e) => &mut e.into_mut().1,
-        Entry::Vacant(v) => match catalog.by_name.get(name) {
+    let staged = match staging.entry(Arc::clone(&name)) {
+        Entry::Occupied(e) => e.into_mut(),
+        Entry::Vacant(v) => match catalog.by_name.get(&name) {
             Some(c) => {
-                let state = match base.and_then(|b| b.get(name)) {
+                let state = match base.and_then(|b| b.get(&name)) {
                     Some((_, s)) => s.clone(),
                     None => (*c.state.load_full()).clone(),
                 };
-                &mut v.insert((Arc::clone(c), state)).1
+                if let Some(u) = undo.as_deref_mut() {
+                    u.created.push(Arc::clone(&name));
+                }
+                v.insert(Staged { collection: Arc::clone(c), state, overlay: HashMap::new() })
             }
             None => return OpResult { id, status: OpStatus::CollectionNotFound, version: None, current_version: None },
         },
     };
-    match op {
+    let existing = staged.current(&id).cloned();
+    let stored = match staged.overlay.get(&id) {
+        Some(_) => false, // not the key's first effect in this group; net_effect keeps the first
+        None => existing.is_some(),
+    };
+    let (value, status) = match op {
         WriteOp::Upsert { feature, precondition, .. } => {
-            let existing = state.by_id.get(&feature.id).cloned();
             if let Some(status) = check(precondition, existing.as_ref()) {
                 return OpResult { id, status, version: None, current_version: existing.map(|f| f.version) };
             }
-            state.last_version += 1;
-            let f = Arc::new(feature.into_feature(state.last_version));
-            if let Some(old) = &existing {
-                let removed = state.tree.remove(&old.bbox, |x| Arc::ptr_eq(x, old));
-                assert!(removed.is_some(), "index out of sync: {} missing from the R-tree", old.id);
-            }
-            state.tree.insert(f.bbox, Arc::clone(&f));
-            state.by_id.insert(Arc::clone(&f));
-            effects.push(Effect { collection: state.meta.id, id: Arc::clone(&id), value: Some(Arc::clone(&f)), unit });
-            let status = if existing.is_some() { OpStatus::Updated } else { OpStatus::Created };
-            OpResult { id, status, version: Some(f.version), current_version: None }
+            let f = Arc::new(feature.into_feature(staged.state.last_version + 1));
+            (Some(f), if existing.is_some() { OpStatus::Updated } else { OpStatus::Created })
         }
         WriteOp::Delete { precondition, .. } => {
-            let existing = state.by_id.get(&id).cloned();
             let Some(old) = existing else {
                 return OpResult { id, status: OpStatus::NotFound, version: None, current_version: None };
             };
             if let Some(status) = check(precondition, Some(&old)) {
                 return OpResult { id, status, version: None, current_version: Some(old.version) };
             }
-            let removed = state.tree.remove(&old.bbox, |x| Arc::ptr_eq(x, &old));
-            assert!(removed.is_some(), "index out of sync: {} missing from the R-tree", old.id);
-            state.by_id.remove(&id);
-            state.last_version += 1;
-            effects.push(Effect { collection: state.meta.id, id: Arc::clone(&id), value: None, unit });
-            OpResult { id, status: OpStatus::Deleted, version: Some(state.last_version), current_version: None }
+            (None, OpStatus::Deleted)
         }
+    };
+    if let Some(u) = undo {
+        u.versions.push((Arc::clone(&name), staged.state.last_version));
+        u.overlay.push((name, Arc::clone(&id), staged.overlay.get(&id).cloned()));
     }
+    staged.state.last_version += 1;
+    let version = staged.state.last_version;
+    staged.overlay.insert(Arc::clone(&id), value.clone());
+    effects.push(Effect { collection: staged.state.meta.id, id: Arc::clone(&id), value, unit, stored });
+    OpResult { id, status, version: Some(version), current_version: None }
 }
 
 /// Collapses effects to the final state of each key and divides the rows into independently
@@ -482,35 +587,35 @@ fn net_effect(effects: Vec<Effect>, working: &Working) -> CommitBatch {
     }
     let units = effects.iter().map(|e| e.unit).max().unwrap_or(0) as usize + 1;
     let mut parent: Vec<u32> = (0..units as u32).collect();
-    let mut last: HashMap<(u32, Arc<str>), (Option<crate::FeatureRef>, u32)> = HashMap::with_capacity(effects.len());
+    // (final value, unit of the last effect, stored before the group)
+    let mut last: HashMap<(u32, Arc<str>), (Value, u32, bool)> = HashMap::with_capacity(effects.len());
     for e in effects {
         match last.entry((e.collection, e.id)) {
             Entry::Occupied(mut o) => {
                 let (a, b) = (find(&mut parent, o.get().1), find(&mut parent, e.unit));
                 parent[a as usize] = b;
-                o.insert((e.value, e.unit));
+                let stored = o.get().2;
+                o.insert((e.value, e.unit, stored));
             }
             Entry::Vacant(v) => {
-                v.insert((e.value, e.unit));
+                v.insert((e.value, e.unit, e.stored));
             }
         }
     }
     // Number the components densely.
     let mut part_of_root: HashMap<u32, u32> = HashMap::new();
     let mut batch = CommitBatch::default();
-    for ((c, id), (v, unit)) in last {
+    for ((c, id), (v, unit, stored)) in last {
+        // Created and deleted within the group: storage never sees it.
+        if v.is_none() && !stored {
+            continue;
+        }
         let root = find(&mut parent, unit);
         let next = part_of_root.len() as u32;
         let part = *part_of_root.entry(root).or_insert(next);
         match v {
-            Some(f) => {
-                batch.upserts.push((c, f));
-                batch.upsert_parts.push(part);
-            }
-            None => {
-                batch.deletes.push((c, id));
-                batch.delete_parts.push(part);
-            }
+            Some(f) => batch.upsert(c, f, stored, part),
+            None => batch.delete(c, id, part),
         }
     }
     batch.parts = part_of_root.len() as u32;

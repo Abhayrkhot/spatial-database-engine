@@ -229,8 +229,9 @@ async fn randomized_against_brute_force() {
     let mut model: HashMap<String, Geometry> = HashMap::new();
     for round in 0..20 {
         let mut ops = Vec::new();
-        for _ in 0..500 {
-            let id = format!("f{}", rng.random_range(0..3000));
+        // Every third round is large enough for the writer's parallel tree and id-index paths.
+        for _ in 0..if round % 3 == 2 { 6_000 } else { 500 } {
+            let id = format!("f{}", rng.random_range(0..8000));
             // Delete only ids that exist: in atomic rounds a missing id rolls the batch back.
             if rng.random_bool(0.15) && model.contains_key(&id) {
                 ops.push(delete("r", &id, Precondition::None));

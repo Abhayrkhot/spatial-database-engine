@@ -4,10 +4,12 @@
 //!   session advisory lock on the writer connection and fails if another process holds it.
 //!   Every write goes through that connection, so losing it (and with it the lock) also stops
 //!   all writes; [`ConnectionMonitor`] tells the server to restart.
-//! * **Commits** send `BEGIN`, the upsert, delete and version statements and `COMMIT` as one
-//!   pipelined round trip. Rows travel as parallel arrays expanded with `UNNEST`, one statement
-//!   per kind regardless of batch size. Any error is fatal for the engine (crash-only), so an
-//!   aborted transaction never needs to be recovered in place.
+//! * **Commits** send `BEGIN`, the insert, update, delete and version statements and `COMMIT`
+//!   as one pipelined round trip. Rows travel as parallel arrays expanded with `UNNEST`, one
+//!   statement per kind regardless of batch size. New rows are plain inserts and replaced rows
+//!   plain updates (the engine knows which is which); updates and deletes verify their row
+//!   counts in the transaction. Any error is fatal for the engine (crash-only), so an aborted
+//!   transaction never needs to be recovered in place.
 //! * **Recovery** splits each collection's partition into page ranges and streams them with
 //!   `COPY ... TO STDOUT (FORMAT binary)` over parallel connections (TID range scans), decoding
 //!   WKB on the same threads.
@@ -29,8 +31,11 @@ use tracing::{debug, info, warn};
 const WRITER_LOCK: i64 = 0x5344_425f_5752_4954; // "SDB_WRIT"
 const MIGRATION_LOCK: i64 = 0x5344_425f_4d49_4752; // "SDB_MIGR"
 
-const MIGRATIONS: &[(i32, &str)] =
-    &[(1, include_str!("../migrations/0001_init.sql")), (2, include_str!("../migrations/0002_parallel_commit.sql"))];
+const MIGRATIONS: &[(i32, &str)] = &[
+    (1, include_str!("../migrations/0001_init.sql")),
+    (2, include_str!("../migrations/0002_parallel_commit.sql")),
+    (3, include_str!("../migrations/0003_insert_update.sql")),
+];
 
 /// Batches smaller than this commit on one connection: below it, a parallel commit saves less
 /// than it costs.
@@ -75,7 +80,8 @@ impl Default for PgOptions {
 
 struct Statements {
     fence: Statement,
-    upsert: Statement,
+    insert: Statement,
+    update: Statement,
     delete: Statement,
     versions: Statement,
 }
@@ -149,20 +155,32 @@ impl PgStorage {
 
 async fn prepare(client: &Client) -> Result<Statements, StorageError> {
     let fence = client.prepare("SELECT sdb_fence($1)").await.map_err(|e| other("prepare fence", e))?;
-    let upsert = client
+    let insert = client
         .prepare(
             "INSERT INTO sdb_features (collection_id, id, version, geometry, properties)
              SELECT c, i, v, g, p::jsonb
-             FROM UNNEST($1::int4[], $2::text[], $3::int8[], $4::bytea[], $5::text[]) AS t(c, i, v, g, p)
-             ON CONFLICT (collection_id, id) DO UPDATE
-             SET version = EXCLUDED.version, geometry = EXCLUDED.geometry, properties = EXCLUDED.properties",
+             FROM UNNEST($1::int4[], $2::text[], $3::int8[], $4::bytea[], $5::text[]) AS t(c, i, v, g, p)",
         )
         .await
-        .map_err(|e| other("prepare upsert", e))?;
+        .map_err(|e| other("prepare insert", e))?;
+    let update = client
+        .prepare(
+            "WITH u AS (
+                 UPDATE sdb_features f SET version = t.v, geometry = t.g, properties = t.p::jsonb
+                 FROM UNNEST($1::int4[], $2::text[], $3::int8[], $4::bytea[], $5::text[]) AS t(c, i, v, g, p)
+                 WHERE f.collection_id = t.c AND f.id = t.i
+                 RETURNING 1)
+             SELECT sdb_expect((SELECT count(*) FROM u), cardinality($1::int4[]), 'update')",
+        )
+        .await
+        .map_err(|e| other("prepare update", e))?;
     let delete = client
         .prepare(
-            "DELETE FROM sdb_features f USING UNNEST($1::int4[], $2::text[]) AS d(c, i)
-             WHERE f.collection_id = d.c AND f.id = d.i",
+            "WITH d AS (
+                 DELETE FROM sdb_features f USING UNNEST($1::int4[], $2::text[]) AS d(c, i)
+                 WHERE f.collection_id = d.c AND f.id = d.i
+                 RETURNING 1)
+             SELECT sdb_expect((SELECT count(*) FROM d), cardinality($1::int4[]), 'delete')",
         )
         .await
         .map_err(|e| other("prepare delete", e))?;
@@ -175,7 +193,7 @@ async fn prepare(client: &Client) -> Result<Statements, StorageError> {
         )
         .await
         .map_err(|e| other("prepare versions", e))?;
-    Ok(Statements { fence, upsert, delete, versions })
+    Ok(Statements { fence, insert, update, delete, versions })
 }
 
 async fn migrate(client: &mut Client) -> Result<(), StorageError> {
@@ -432,11 +450,13 @@ impl Storage for PgStorage {
         let mut work: Vec<ShardRows<'_>> = (0..shards).map(|_| ShardRows::default()).collect();
         for (i, (c, f)) in batch.upserts.iter().enumerate() {
             let w = &mut work[part(&batch.upsert_parts, i)];
-            w.uc.push(i32::try_from(*c).map_err(|e| other("collection id", e))?);
-            w.ui.push(&f.id);
-            w.uv.push(i64::try_from(f.version).map_err(|e| other("version", e))?);
-            w.ug.push(sdb_geom::wkb::encode(&f.geometry));
-            w.up.push(f.properties.as_deref());
+            let rows =
+                if batch.upsert_existing.get(i).copied().unwrap_or(false) { &mut w.update } else { &mut w.insert };
+            rows.c.push(i32::try_from(*c).map_err(|e| other("collection id", e))?);
+            rows.i.push(&f.id);
+            rows.v.push(i64::try_from(f.version).map_err(|e| other("version", e))?);
+            rows.g.push(sdb_geom::wkb::encode(&f.geometry));
+            rows.p.push(f.properties.as_deref());
         }
         for (i, (c, id)) in batch.deletes.iter().enumerate() {
             let w = &mut work[part(&batch.delete_parts, i)];
@@ -465,21 +485,37 @@ impl Storage for PgStorage {
     }
 }
 
-/// The rows one connection commits, as parallel arrays for `UNNEST`.
+/// Runs an insert or update statement over `rows` (nothing when empty). The request is sent
+/// on the first poll, so polling these in order pipelines them.
+async fn execute_rows(c: &Client, st: &Statement, rows: &Rows<'_>) -> Result<u64, tokio_postgres::Error> {
+    if rows.c.is_empty() {
+        return Ok(0);
+    }
+    c.execute(st, &[&rows.c, &rows.i, &rows.v, &rows.g, &rows.p]).await
+}
+
+/// Feature rows as parallel arrays for `UNNEST`.
+#[derive(Default)]
+struct Rows<'a> {
+    c: Vec<i32>,
+    i: Vec<&'a str>,
+    v: Vec<i64>,
+    g: Vec<Vec<u8>>,
+    p: Vec<Option<&'a str>>,
+}
+
+/// The rows one connection commits.
 #[derive(Default)]
 struct ShardRows<'a> {
-    uc: Vec<i32>,
-    ui: Vec<&'a str>,
-    uv: Vec<i64>,
-    ug: Vec<Vec<u8>>,
-    up: Vec<Option<&'a str>>,
+    insert: Rows<'a>,
+    update: Rows<'a>,
     dc: Vec<i32>,
     di: Vec<&'a str>,
 }
 
 impl ShardRows<'_> {
     fn is_empty(&self) -> bool {
-        self.uc.is_empty() && self.dc.is_empty()
+        self.insert.c.is_empty() && self.update.c.is_empty() && self.dc.is_empty()
     }
 }
 
@@ -497,17 +533,17 @@ async fn shard_txn(
     let (c, st) = (&shard.client, &shard.stmts);
     let begin = c.batch_execute("BEGIN");
     let fence = async { c.execute(&st.fence, &[&epoch]).await };
-    let upsert = async {
-        if w.uc.is_empty() { Ok(0) } else { c.execute(&st.upsert, &[&w.uc, &w.ui, &w.uv, &w.ug, &w.up]).await }
-    };
+    let insert = execute_rows(c, &st.insert, &w.insert);
+    let update = execute_rows(c, &st.update, &w.update);
     let delete = async { if w.dc.is_empty() { Ok(0) } else { c.execute(&st.delete, &[&w.dc, &w.di]).await } };
     let versions = async { if vc.is_empty() { Ok(0) } else { c.execute(&st.versions, &[&vc, &vv, &n]).await } };
     let commit = c.batch_execute("COMMIT");
-    let (b, f, u, d, v, cm) = futures::join!(begin, fence, upsert, delete, versions, commit);
+    let (b, f, i, u, d, v, cm) = futures::join!(begin, fence, insert, update, delete, versions, commit);
     for (stage, r) in [
         ("begin", b),
         ("fence", f.map(|_| ())),
-        ("upsert", u.map(|_| ())),
+        ("insert", i.map(|_| ())),
+        ("update", u.map(|_| ())),
         ("delete", d.map(|_| ())),
         ("versions", v.map(|_| ())),
         ("commit", cm),

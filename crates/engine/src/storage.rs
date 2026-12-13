@@ -36,6 +36,12 @@ pub struct LoadedCollection {
 /// The net effect of one group commit. Every `(collection, id)` appears at most once across
 /// `upserts` and `deletes`.
 ///
+/// The engine is the database's only writer, so it knows which rows storage holds:
+/// `upsert_existing[i]` says whether the i-th upsert replaces a stored row (`false`: a new
+/// row), and every delete removes a stored row. A storage may rely on this (plain inserts and
+/// updates are cheaper than upserts) and must fail the commit, rather than write, if storage
+/// disagrees.
+///
 /// Rows are divided into `parts`: `upsert_parts[i]` and `delete_parts[i]` name the part of the
 /// i-th upsert and delete. Each atomic request lies entirely within one part, so a storage may
 /// commit different parts in separate transactions (in parallel) and still never apply half of
@@ -43,6 +49,7 @@ pub struct LoadedCollection {
 #[derive(Debug, Default)]
 pub struct CommitBatch {
     pub upserts: Vec<(u32, FeatureRef)>,
+    pub upsert_existing: Vec<bool>,
     pub deletes: Vec<(u32, Arc<str>)>,
     pub upsert_parts: Vec<u32>,
     pub delete_parts: Vec<u32>,
@@ -58,6 +65,19 @@ impl CommitBatch {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Adds an upsert of `f` into `collection`; `existing` says whether storage holds the row.
+    pub fn upsert(&mut self, collection: u32, f: FeatureRef, existing: bool, part: u32) {
+        self.upserts.push((collection, f));
+        self.upsert_existing.push(existing);
+        self.upsert_parts.push(part);
+    }
+
+    /// Adds the deletion of a stored row.
+    pub fn delete(&mut self, collection: u32, id: Arc<str>, part: u32) {
+        self.deletes.push((collection, id));
+        self.delete_parts.push(part);
     }
 }
 
@@ -170,6 +190,19 @@ impl Storage for MemStorage {
             return Err(StorageError::Other("injected commit failure".into()));
         }
         let mut d = self.data();
+        // Check before writing, so a refused batch leaves nothing behind (like a rolled-back
+        // transaction).
+        for (i, (c, f)) in batch.upserts.iter().enumerate() {
+            let stored = d.features.get(c).is_some_and(|m| m.contains_key(&f.id));
+            if batch.upsert_existing.get(i).copied().unwrap_or(stored) != stored {
+                return Err(StorageError::Other(format!("upsert of {:?}: stored {stored}, engine thinks not", f.id)));
+            }
+        }
+        if let Some((_, id)) =
+            batch.deletes.iter().find(|(c, id)| !d.features.get(c).is_some_and(|m| m.contains_key(id)))
+        {
+            return Err(StorageError::Other(format!("delete of {id:?}, which is not stored")));
+        }
         for (c, f) in &batch.upserts {
             d.features.entry(*c).or_default().insert(Arc::clone(&f.id), Arc::clone(f));
         }

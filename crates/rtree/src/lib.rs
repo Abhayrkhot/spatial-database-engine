@@ -15,10 +15,13 @@
 //!   subtrees) reinserted at their original level, so every non-root node stays between the
 //!   minimum and maximum fill.
 //! * **Bulk loading** uses Sort-Tile-Recursive packing (parallel with the `parallel` feature).
+//! * **Batch insertion** places many items in one top-down pass and fills disjoint subtrees in
+//!   parallel; the engine's writer applies each group commit's inserts this way.
 //! * **Queries:** rectangle intersection with a containment shortcut, and an incremental
 //!   best-first nearest-neighbour iterator that can refine bounding-box distances with an exact
 //!   distance function (Hjaltason and Samet).
 
+mod batch;
 mod bulk;
 mod nearest;
 mod node;
@@ -312,11 +315,11 @@ fn push_or_split<E, const M: usize>(
     Some(second)
 }
 
-fn leaf_of<T, const M: usize>(entries: Vec<(Rect, T)>) -> Node<T, M> {
+pub(crate) fn leaf_of<T, const M: usize>(entries: Vec<(Rect, T)>) -> Node<T, M> {
     Node::leaf(entries.into_iter().map(|(rect, item)| Entry { rect, item }))
 }
 
-fn branch_of<T, const M: usize>(children: Vec<(Rect, Arc<Node<T, M>>)>) -> Node<T, M> {
+pub(crate) fn branch_of<T, const M: usize>(children: Vec<(Rect, Arc<Node<T, M>>)>) -> Node<T, M> {
     Node::branch(children.into_iter().map(|(rect, node)| Child { rect, node }))
 }
 
@@ -351,7 +354,7 @@ fn insert_rec<T: Clone, const M: usize>(
 }
 
 /// R* ChooseSubtree over the first `len` slots of `rects`.
-fn choose_subtree<const M: usize>(
+pub(crate) fn choose_subtree<const M: usize>(
     rects: &Rects<M>,
     len: usize,
     r: &Rect,

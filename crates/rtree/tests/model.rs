@@ -10,6 +10,7 @@ use sdb_rtree::{Params, RTree, Rect};
 #[derive(Clone, Debug)]
 enum Op {
     Insert(Rect),
+    InsertBatch(Vec<Rect>),
     Remove(usize),
     Query(Rect),
     Nearest(f64, f64, usize),
@@ -25,6 +26,7 @@ fn rect() -> impl Strategy<Value = Rect> {
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         6 => rect().prop_map(Op::Insert),
+        1 => prop::collection::vec(rect(), 0..120).prop_map(Op::InsertBatch),
         3 => any::<usize>().prop_map(Op::Remove),
         2 => (rect(), 0i32..40).prop_map(|(r, grow)| Op::Query(r.buffer(grow as f64))),
         2 => (-50i32..50, -50i32..50, 1usize..20).prop_map(|(x, y, k)| Op::Nearest(x as f64, y as f64, k)),
@@ -74,6 +76,12 @@ fn run<const M: usize>(mut tree: RTree<u32, M>, mut model: Vec<(Rect, u32)>, ops
                 tree.insert(r, next_id);
                 model.push((r, next_id));
                 next_id += 1;
+            }
+            Op::InsertBatch(rs) => {
+                let items: Vec<(Rect, u32)> = rs.into_iter().zip(next_id..).collect();
+                next_id += items.len() as u32;
+                model.extend(items.iter().copied());
+                tree.insert_batch(items);
             }
             Op::Remove(i) if !model.is_empty() => {
                 let (r, id) = model.swap_remove(i % model.len());
