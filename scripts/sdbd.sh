@@ -15,7 +15,7 @@ case "${1:-}" in
     [ -n "${SDB_CPUS:-}" ] && args+=(--cpuset-cpus "$SDB_CPUS")
     db="${SDB_DB-sdb}"
     [ -n "$db" ] && args+=(-e "SDB_DATABASE_URL=$("$repo/scripts/pg.sh" url "$db")")
-    args+=(-e "SDB_LISTEN=127.0.0.1:${SDB_PORT:-8080}" -e "RUST_LOG=${RUST_LOG:-info}")
+    args+=(-e "SDB_LISTEN=127.0.0.1:${SDB_PORT:-8080}" -e "RUST_LOG=${RUST_LOG:-info}" -e "SDB_LOG_FORMAT=${SDB_LOG_FORMAT:-text}")
     docker run "${args[@]}" "$image" /src/target/release/sdbd "$@" >/dev/null
     for _ in $(seq 600); do
       if curl -sf "http://127.0.0.1:${SDB_PORT:-8080}/readyz" >/dev/null; then echo "sdbd ready"; exit 0; fi

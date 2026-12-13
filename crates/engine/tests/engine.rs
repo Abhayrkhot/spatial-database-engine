@@ -333,3 +333,65 @@ async fn concurrent_readers_see_consistent_snapshots() {
     }
     assert_eq!(e.snapshot("c").unwrap().last_version(), 200 * 200);
 }
+
+/// The writer applies the next group on top of the previous, still-committing one. Chains of
+/// If-Match updates would fail if a group ever started from a stale state; collection DDL is
+/// interleaved to exercise the pipeline stopping and restarting; a restart on the same storage
+/// must reproduce exactly what was acknowledged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pipelined_groups_chain_versions_and_survive_restart() {
+    let storage = MemStorage::new();
+    let e = engine(storage.clone()).await;
+    e.create_collection("c", None).await.unwrap();
+    let chains: Vec<_> = (0..64)
+        .map(|w| {
+            let e = e.clone();
+            tokio::spawn(async move {
+                let id = format!("k{w}");
+                let mut version = None;
+                for step in 0..100 {
+                    let precondition = version.map_or(Precondition::IfAbsent, Precondition::IfMatch);
+                    let op = WriteOp::Upsert {
+                        collection: "c".into(),
+                        feature: NewFeature::new(id.as_str(), point(step as f64, w as f64), None).unwrap(),
+                        precondition,
+                    };
+                    let r = e.write(vec![op], false).await.unwrap().pop().unwrap();
+                    assert!(r.status.is_success(), "{id} step {step}: {r:?}");
+                    version = r.version;
+                }
+                (id, version.unwrap())
+            })
+        })
+        .collect();
+    let ddl = {
+        let e = e.clone();
+        tokio::spawn(async move {
+            for i in 0..20 {
+                let name = format!("tmp{i}");
+                e.create_collection(&name, None).await.unwrap();
+                e.write(vec![upsert(&name, "x", point(0.0, 0.0), None)], false).await.unwrap();
+                e.drop_collection(&name).await.unwrap();
+            }
+        })
+    };
+    let mut finals = Vec::new();
+    for c in chains {
+        finals.push(c.await.unwrap());
+    }
+    ddl.await.unwrap();
+    let s = e.snapshot("c").unwrap();
+    assert_eq!(s.last_version(), 64 * 100);
+    for (id, v) in &finals {
+        let f = s.get(id).unwrap();
+        assert_eq!((f.version, f.bbox.min_x), (*v, 99.0));
+    }
+    e.shutdown().await;
+    let e = engine(storage).await;
+    let s2 = e.snapshot("c").unwrap();
+    assert_eq!(s2.last_version(), s.last_version());
+    for (id, v) in &finals {
+        assert_eq!(s2.get(id).unwrap().version, *v);
+    }
+    assert_eq!(e.collections().len(), 1);
+}

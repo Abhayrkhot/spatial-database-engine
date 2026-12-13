@@ -8,7 +8,9 @@
 //! 1. clone the touched collections' published states (O(1), persistent structures),
 //! 2. apply each request to the clones, checking preconditions; an atomic request applies to
 //!    a scratch clone that is kept only if every operation succeeds,
-//! 3. commit the net effect to storage in one transaction,
+//! 3. commit the net effect to storage in one transaction, while the next group is already
+//!    being applied in memory on top of this one (pipelining hides the CPU work behind the
+//!    commit round trip),
 //! 4. publish the new states (one atomic pointer swap per collection) and reply.
 //!
 //! A storage failure leaves the outcome of the commit unknown. The writer then fails every
@@ -112,25 +114,7 @@ impl<S: Storage> Writer<S> {
                 },
             };
             let result = match cmd {
-                Command::Write { .. } => {
-                    let mut group = vec![cmd];
-                    let mut ops = op_count(&group[0]);
-                    while ops < self.config.max_batch_ops {
-                        match self.rx.try_recv() {
-                            Ok(c @ Command::Write { .. }) => {
-                                ops += op_count(&c);
-                                group.push(c);
-                            }
-                            Ok(other) => {
-                                pending = Some(other);
-                                break;
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    gauge!("sdb_write_queue_depth").set(self.rx.len() as f64);
-                    self.commit_group(group).await
-                }
+                Command::Write { .. } => self.write_pipeline(cmd, &mut pending).await,
                 Command::Create { name, extent, reply } => self.create(name, extent, reply).await,
                 Command::Drop { name, reply } => self.drop_collection(name, reply).await,
                 Command::Shutdown { reply } => {
@@ -249,70 +233,139 @@ impl<S: Storage> Writer<S> {
         }
     }
 
-    async fn commit_group(&mut self, group: Vec<Command>) -> Result<(), String> {
-        let started = Instant::now();
+    /// Commits groups back to back, starting with the group that `first` opens, while the next
+    /// group is applied in memory during the current commit. Each group is applied on top of the
+    /// previous (not yet committed) one; that is safe because a failed commit stops the writer
+    /// before anything after it is published. Returns once the queue holds no more writes.
+    async fn write_pipeline(&mut self, first: Command, pending: &mut Option<Command>) -> Result<(), String> {
+        let max_ops = self.config.max_batch_ops;
         let catalog = self.shared.catalog.load_full();
-        let mut working: Working = HashMap::new();
-        let mut effects: Vec<Effect> = Vec::new();
-        let mut replies: Vec<(WriteReply, Result<Vec<OpResult>, EngineError>)> = Vec::with_capacity(group.len());
-        let mut op_total = 0usize;
-
-        for cmd in group {
-            let Command::Write { ops, atomic, reply } = cmd else { continue };
-            op_total += ops.len();
-            if atomic {
-                let mut scratch = working.clone();
-                let mut local = Vec::with_capacity(ops.len());
-                let mut results = Vec::with_capacity(ops.len());
-                let mut failed = None;
-                for (index, op) in ops.into_iter().enumerate() {
-                    let r = apply(&catalog, &mut scratch, op, &mut local);
-                    if r.status.is_success() {
-                        results.push(r);
-                    } else {
-                        failed = Some(EngineError::AtomicRollback { index, result: r });
-                        break;
-                    }
+        let mut group = vec![first];
+        take_queued(&mut self.rx, &mut group, max_ops, pending);
+        let mut current = prepare(&catalog, None, group);
+        let (storage, rx) = (&mut self.storage, &mut self.rx);
+        loop {
+            gauge!("sdb_write_queue_depth").set(rx.len() as f64);
+            let commit = async {
+                if current.batch.is_empty() {
+                    return Ok(());
                 }
-                match failed {
-                    None => {
-                        working = scratch;
-                        effects.extend(local);
-                        replies.push((reply, Ok(results)));
-                    }
-                    Some(e) => replies.push((reply, Err(e))),
+                let t = Instant::now();
+                let r = storage.commit(&current.batch).await;
+                histogram!("sdb_commit_seconds").record(t.elapsed().as_secs_f64());
+                histogram!("sdb_commit_rows").record(current.batch.len() as f64);
+                r
+            };
+            let next = async {
+                let mut group = Vec::new();
+                if pending.is_none() {
+                    take_queued(rx, &mut group, max_ops, pending);
                 }
-            } else {
-                let results = ops.into_iter().map(|op| apply(&catalog, &mut working, op, &mut effects)).collect();
-                replies.push((reply, Ok(results)));
-            }
-        }
-
-        if !effects.is_empty() {
-            let batch = net_effect(effects, &working);
-            let commit_started = Instant::now();
-            if let Err(e) = self.storage.commit(&batch).await {
+                (!group.is_empty()).then(|| prepare(&catalog, Some(&current.working), group))
+            };
+            let (committed, next) = tokio::join!(commit, next);
+            if let Err(e) = committed {
                 let err = EngineError::Unavailable(format!("storage commit failed, outcome unknown: {e}"));
-                for (reply, _) in replies {
+                for (reply, _) in current.replies.into_iter().chain(next.into_iter().flat_map(|n| n.replies)) {
                     let _ = reply.send(Err(err.clone()));
                 }
                 return Err(e.to_string());
             }
-            histogram!("sdb_commit_seconds").record(commit_started.elapsed().as_secs_f64());
-            histogram!("sdb_commit_rows").record(batch.len() as f64);
-            for (_, (collection, state)) in working {
-                gauge!("sdb_features", "collection" => collection.meta.name.to_string()).set(state.len() as f64);
-                collection.state.store(Arc::new(state));
+            current.publish();
+            match next {
+                Some(n) => current = n,
+                None => return Ok(()),
             }
         }
-        counter!("sdb_write_ops_total").increment(op_total as u64);
-        counter!("sdb_write_requests_total").increment(replies.len() as u64);
-        histogram!("sdb_write_group_seconds").record(started.elapsed().as_secs_f64());
-        for (reply, r) in replies {
+    }
+}
+
+/// Moves queued write commands into `group` until it holds `max_ops` operations. A queued
+/// non-write command is parked in `pending` and ends the group.
+fn take_queued(rx: &mut mpsc::Receiver<Command>, group: &mut Vec<Command>, max_ops: usize, pending: &mut Option<Command>) {
+    let mut ops: usize = group.iter().map(op_count).sum();
+    while ops < max_ops {
+        match rx.try_recv() {
+            Ok(c @ Command::Write { .. }) => {
+                ops += op_count(&c);
+                group.push(c);
+            }
+            Ok(other) => {
+                *pending = Some(other);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+type Replies = Vec<(WriteReply, Result<Vec<OpResult>, EngineError>)>;
+
+/// A group applied in memory and ready to commit.
+struct Prepared {
+    working: Working,
+    batch: CommitBatch,
+    replies: Replies,
+    ops: usize,
+    started: Instant,
+}
+
+impl Prepared {
+    /// Publishes the new states and answers the requests. Call only after the commit.
+    fn publish(self) {
+        for (_, (collection, state)) in self.working {
+            gauge!("sdb_features", "collection" => collection.meta.name.to_string()).set(state.len() as f64);
+            collection.state.store(Arc::new(state));
+        }
+        counter!("sdb_write_ops_total").increment(self.ops as u64);
+        counter!("sdb_write_requests_total").increment(self.replies.len() as u64);
+        histogram!("sdb_write_group_seconds").record(self.started.elapsed().as_secs_f64());
+        for (reply, r) in self.replies {
             let _ = reply.send(r);
         }
-        Ok(())
     }
+}
+
+/// Applies a group of write commands. Collections start from `base` (the previous, uncommitted
+/// group's states) when it has them, else from their published state.
+fn prepare(catalog: &Catalog, base: Option<&Working>, group: Vec<Command>) -> Prepared {
+    let started = Instant::now();
+    let mut working: Working = HashMap::new();
+    let mut effects: Vec<Effect> = Vec::new();
+    let mut replies: Replies = Vec::with_capacity(group.len());
+    let mut ops = 0usize;
+    for cmd in group {
+        let Command::Write { ops: batch, atomic, reply } = cmd else { continue };
+        ops += batch.len();
+        if atomic {
+            let mut scratch = working.clone();
+            let mut local = Vec::with_capacity(batch.len());
+            let mut results = Vec::with_capacity(batch.len());
+            let mut failed = None;
+            for (index, op) in batch.into_iter().enumerate() {
+                let r = apply(catalog, base, &mut scratch, op, &mut local);
+                if r.status.is_success() {
+                    results.push(r);
+                } else {
+                    failed = Some(EngineError::AtomicRollback { index, result: r });
+                    break;
+                }
+            }
+            match failed {
+                None => {
+                    working = scratch;
+                    effects.extend(local);
+                    replies.push((reply, Ok(results)));
+                }
+                Some(e) => replies.push((reply, Err(e))),
+            }
+        } else {
+            let results = batch.into_iter().map(|op| apply(catalog, base, &mut working, op, &mut effects)).collect();
+            replies.push((reply, Ok(results)));
+        }
+    }
+    let batch = if effects.is_empty() { CommitBatch::default() } else { net_effect(effects, &working) };
+    Prepared { working, batch, replies, ops, started }
 }
 
 fn op_count(c: &Command) -> usize {
@@ -336,7 +389,7 @@ fn check(cond: Precondition, existing: Option<&crate::FeatureRef>) -> Option<OpS
 }
 
 /// Applies one operation to the working state and records its storage effect.
-fn apply(catalog: &Catalog, working: &mut Working, op: WriteOp, effects: &mut Vec<Effect>) -> OpResult {
+fn apply(catalog: &Catalog, base: Option<&Working>, working: &mut Working, op: WriteOp, effects: &mut Vec<Effect>) -> OpResult {
     let (name, id) = match &op {
         WriteOp::Upsert { collection, feature, .. } => (collection, &feature.id),
         WriteOp::Delete { collection, id, .. } => (collection, id),
@@ -346,7 +399,10 @@ fn apply(catalog: &Catalog, working: &mut Working, op: WriteOp, effects: &mut Ve
         Entry::Occupied(e) => &mut e.into_mut().1,
         Entry::Vacant(v) => match catalog.by_name.get(name) {
             Some(c) => {
-                let state = (*c.state.load_full()).clone();
+                let state = match base.and_then(|b| b.get(name)) {
+                    Some((_, s)) => s.clone(),
+                    None => (*c.state.load_full()).clone(),
+                };
                 &mut v.insert((Arc::clone(c), state)).1
             }
             None => return OpResult { id, status: OpStatus::CollectionNotFound, version: None, current_version: None },

@@ -113,7 +113,7 @@ fn http_request(collection: &str, spec: &QuerySpec, output: &str) -> Req {
     };
     match spec {
         QuerySpec::BBox(r) => get(format!(
-            "{base}/items?bbox={},{},{},{}&limit=100000&output={output}",
+            "{base}/items?bbox={},{},{},{}&limit=10000&output={output}",
             r.min_x, r.min_y, r.max_x, r.max_y
         )),
         QuerySpec::Nearest { x, y, k } => get(format!("{base}/nearest?point={x},{y}&k={k}&output={output}")),
@@ -121,11 +121,11 @@ fn http_request(collection: &str, spec: &QuerySpec, output: &str) -> Req {
             let mut buf = Vec::new();
             write_geometry(&mut buf, g);
             let geometry: serde_json::Value = serde_json::from_slice(&buf).unwrap_or_default();
-            post(json!({"geometry": geometry, "limit": 100_000, "output": output}))
+            post(json!({"geometry": geometry, "limit": 10_000, "output": output}))
         }
         QuerySpec::WithinDistance { x, y, d } => post(json!({
             "within_distance": {"geometry": {"type": "Point", "coordinates": [x, y]}, "distance": d},
-            "limit": 100_000, "output": output,
+            "limit": 10_000, "output": output,
         })),
         QuerySpec::Get(id) => get(format!("{base}/items/{id}")),
     }
