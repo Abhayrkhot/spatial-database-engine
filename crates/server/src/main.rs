@@ -2,11 +2,9 @@
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use axum::error_handling::HandleErrorLayer;
 use axum::extract::DefaultBodyLimit;
 use axum::http::StatusCode;
 use axum::serve::ListenerExt;
@@ -16,17 +14,15 @@ use sdb_engine::{Engine, EngineConfig, Status};
 use sdb_geom::validate::Limits;
 use sdb_storage_pg::{ConnectionMonitor, PgOptions, PgStorage};
 use tokio::net::TcpListener;
-use tower::{BoxError, ServiceBuilder};
+use tower::ServiceBuilder;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{NotForContentType, Predicate, SizeAbove};
-use tower_http::request_id::{PropagateRequestIdLayer, SetRequestIdLayer};
 use tower_http::timeout::TimeoutLayer;
 use tracing::{error, info, warn};
 
 use sdb_server::api::{self, ApiConfig, AppState};
-use sdb_server::error::ApiError;
-use sdb_server::telemetry;
+use sdb_server::telemetry::{self, EdgeRef};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -219,26 +215,19 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
         });
     }
 
-    let state = AppState {
-        engine: engine.clone(),
-        cfg: Arc::new(ApiConfig { default_limit: args.default_limit, max_limit: args.max_limit, max_id_len: 512 }),
-        metrics: Some(metrics),
-    };
+    let state = AppState::new(
+        engine.clone(),
+        ApiConfig { default_limit: args.default_limit, max_limit: args.max_limit, max_id_len: 512 },
+        Some(metrics),
+    );
     let compression = CompressionLayer::new()
         .compress_when(SizeAbove::new(8 * 1024).and(NotForContentType::const_new("application/x-ndjson")));
+    // Outermost first: request id and load shedding, panic isolation, timeout, compression,
+    // body limit; latency is recorded per route, inside the router.
     let app = api::router(state).layer(axum::middleware::from_fn(telemetry::track)).layer(
         ServiceBuilder::new()
-            .layer(SetRequestIdLayer::x_request_id(telemetry::RequestIds::new()))
-            .layer(PropagateRequestIdLayer::x_request_id())
+            .layer(axum::middleware::from_fn_with_state(EdgeRef::new(args.max_concurrency), telemetry::edge))
             .layer(CatchPanicLayer::new())
-            .layer(HandleErrorLayer::new(|_: BoxError| async {
-                ApiError {
-                    retry_after: Some(1),
-                    ..ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "overloaded", "too many concurrent requests")
-                }
-            }))
-            .load_shed()
-            .concurrency_limit(args.max_concurrency.max(1))
             .layer(TimeoutLayer::with_status_code(
                 StatusCode::SERVICE_UNAVAILABLE,
                 Duration::from_secs(args.request_timeout_secs),

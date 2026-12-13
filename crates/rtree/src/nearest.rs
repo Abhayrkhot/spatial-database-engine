@@ -1,15 +1,15 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use crate::node::{Entry, Node};
+use crate::node::{Kind as NodeKind, Node, Rects};
 use crate::{RTree, Rect};
 
 enum Kind<'a, T, const M: usize> {
     Node(&'a Node<T, M>),
-    /// Leaf entry keyed by its bounding-box distance (a lower bound of the exact distance).
-    Candidate(&'a Entry<T>),
+    /// Leaf entry `i` keyed by its bounding-box distance (a lower bound of the exact distance).
+    Candidate(&'a Rects<M>, usize, &'a T),
     /// Leaf entry keyed by its exact distance.
-    Exact(&'a Entry<T>),
+    Exact(Rect, &'a T),
 }
 
 struct HeapItem<'a, T, const M: usize> {
@@ -22,8 +22,8 @@ impl<T, const M: usize> HeapItem<'_, T, M> {
     /// results as early as possible and makes the output order deterministic.
     fn rank(&self) -> u8 {
         match self.kind {
-            Kind::Exact(_) => 0,
-            Kind::Candidate(_) => 1,
+            Kind::Exact(..) => 0,
+            Kind::Candidate(..) => 1,
             Kind::Node(_) => 2,
         }
     }
@@ -84,21 +84,20 @@ where
     }
 
     fn push_children(&mut self, node: &'a Node<T, M>) {
-        let (x, y, max) = (self.x, self.y, self.max_dist2);
-        match node {
-            Node::Leaf(es) => {
-                for e in es {
-                    let d = e.rect.min_dist2(x, y);
-                    if d <= max {
-                        self.heap.push(HeapItem { dist2: d, kind: Kind::Candidate(e) });
+        let max = self.max_dist2;
+        let d = node.rects.min_dist2(self.x, self.y);
+        match &node.kind {
+            NodeKind::Leaf(es) => {
+                for (i, e) in es.iter().enumerate() {
+                    if d[i] <= max {
+                        self.heap.push(HeapItem { dist2: d[i], kind: Kind::Candidate(&node.rects, i, e) });
                     }
                 }
             }
-            Node::Branch(cs) => {
-                for c in cs {
-                    let d = c.rect.min_dist2(x, y);
-                    if d <= max {
-                        self.heap.push(HeapItem { dist2: d, kind: Kind::Node(&c.node) });
+            NodeKind::Branch(cs) => {
+                for (i, c) in cs.iter().enumerate() {
+                    if d[i] <= max {
+                        self.heap.push(HeapItem { dist2: d[i], kind: Kind::Node(c) });
                     }
                 }
             }
@@ -110,14 +109,15 @@ impl<'a, T, F, const M: usize> Iterator for NearestIter<'a, T, F, M>
 where
     F: FnMut(&Rect, &T) -> f64,
 {
-    type Item = (f64, &'a Rect, &'a T);
+    type Item = (f64, Rect, &'a T);
 
     fn next(&mut self) -> Option<Self::Item> {
         while let Some(top) = self.heap.pop() {
             match top.kind {
                 Kind::Node(n) => self.push_children(n),
-                Kind::Candidate(e) => {
-                    let d = (self.exact)(&e.rect, &e.item);
+                Kind::Candidate(rects, i, item) => {
+                    let rect = rects.get(i);
+                    let d = (self.exact)(&rect, item);
                     self.refined += 1;
                     debug_assert!(d + 1e-9 * d.max(1.0) >= top.dist2, "exact distance below its lower bound");
                     if d > self.max_dist2 {
@@ -125,11 +125,11 @@ where
                     }
                     // Still the closest thing in the queue: emit without a round trip.
                     if self.heap.peek().is_none_or(|next| d <= next.dist2) {
-                        return Some((d, &e.rect, &e.item));
+                        return Some((d, rect, item));
                     }
-                    self.heap.push(HeapItem { dist2: d, kind: Kind::Exact(e) });
+                    self.heap.push(HeapItem { dist2: d, kind: Kind::Exact(rect, item) });
                 }
-                Kind::Exact(e) => return Some((top.dist2, &e.rect, &e.item)),
+                Kind::Exact(rect, item) => return Some((top.dist2, rect, item)),
             }
         }
         None
@@ -175,7 +175,7 @@ impl<T, const M: usize> RTree<T, M> {
     /// when its box distance can still beat that bound. Compared with the incremental
     /// [`nearest_by`](Self::nearest_by) iterator this keeps the queue small, which matters when
     /// `k` is known up front.
-    pub fn nearest_k_by<F>(&self, x: f64, y: f64, k: usize, max_dist: f64, mut exact: F) -> Vec<(f64, &Rect, &T)>
+    pub fn nearest_k_by<F>(&self, x: f64, y: f64, k: usize, max_dist: f64, mut exact: F) -> Vec<(f64, Rect, &T)>
     where
         F: FnMut(&Rect, &T) -> Option<f64>,
     {
@@ -196,38 +196,39 @@ impl<T, const M: usize> RTree<T, M> {
             if dist2 > limit || (best.len() == k && dist2 >= limit) {
                 break;
             }
-            match node {
-                Node::Leaf(es) => {
-                    for e in es {
-                        let box_d = e.rect.min_dist2(x, y);
+            let ds = node.rects.min_dist2(x, y);
+            match &node.kind {
+                NodeKind::Leaf(es) => {
+                    for (i, item) in es.iter().enumerate() {
+                        let box_d = ds[i];
                         let full = best.len() == k;
                         if box_d > limit || (full && box_d >= limit) {
                             continue;
                         }
-                        let Some(d) = exact(&e.rect, &e.item) else { continue };
+                        let rect = node.rects.get(i);
+                        let Some(d) = exact(&rect, item) else { continue };
                         if d > limit || (full && d >= limit) {
                             continue;
                         }
-                        best.push(Best { dist2: d, entry: e });
+                        best.push(Best { dist2: d, rect, item });
                         if best.len() > k {
                             best.pop();
                         }
                         limit = bound(&best);
                     }
                 }
-                Node::Branch(cs) => {
+                NodeKind::Branch(cs) => {
                     let full = best.len() == k;
-                    for c in cs {
-                        let d = c.rect.min_dist2(x, y);
+                    for (i, c) in cs.iter().enumerate() {
+                        let d = ds[i];
                         if d < limit || (!full && d <= limit) {
-                            queue.push(Pending { dist2: d, node: &c.node });
+                            queue.push(Pending { dist2: d, node: c });
                         }
                     }
                 }
             }
         }
-        let mut out: Vec<(f64, &Rect, &T)> =
-            best.into_iter().map(|b| (b.dist2, &b.entry.rect, &b.entry.item)).collect();
+        let mut out: Vec<(f64, Rect, &T)> = best.into_iter().map(|b| (b.dist2, b.rect, b.item)).collect();
         out.sort_by(|a, b| a.0.total_cmp(&b.0));
         out
     }
@@ -260,7 +261,8 @@ impl<T, const M: usize> Ord for Pending<'_, T, M> {
 /// top.
 struct Best<'a, T> {
     dist2: f64,
-    entry: &'a Entry<T>,
+    rect: Rect,
+    item: &'a T,
 }
 
 impl<T> PartialEq for Best<'_, T> {

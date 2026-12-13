@@ -34,11 +34,34 @@ pub struct ApiConfig {
     pub max_id_len: usize,
 }
 
-#[derive(Clone)]
-pub struct AppState {
+/// What every handler needs.
+pub struct AppInner {
     pub engine: Engine,
-    pub cfg: Arc<ApiConfig>,
+    pub cfg: ApiConfig,
     pub metrics: Option<PrometheusHandle>,
+}
+
+/// Handler state: a `&'static` reference, so extracting it is a pointer copy.
+///
+/// The state is built once and kept for the life of the process. Cloning an `Engine` per
+/// request (as a reference-counted state would) increments and decrements several counters
+/// that every core shares, which measurably limited throughput on small requests.
+#[derive(Clone, Copy)]
+pub struct AppState(&'static AppInner);
+
+impl AppState {
+    /// Builds the state; it lives for the rest of the process.
+    pub fn new(engine: Engine, cfg: ApiConfig, metrics: Option<PrometheusHandle>) -> AppState {
+        AppState(Box::leak(Box::new(AppInner { engine, cfg, metrics })))
+    }
+}
+
+impl std::ops::Deref for AppState {
+    type Target = AppInner;
+
+    fn deref(&self) -> &AppInner {
+        self.0
+    }
 }
 
 pub fn router(state: AppState) -> Router {
@@ -78,7 +101,11 @@ async fn readyz(State(s): State<AppState>) -> Response {
 
 async fn metrics(State(s): State<AppState>) -> Response {
     match &s.metrics {
-        Some(h) => ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], h.render()).into_response(),
+        Some(h) => {
+            let mut text = h.render();
+            crate::telemetry::render_http(&mut text);
+            ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], text).into_response()
+        }
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -340,7 +367,7 @@ async fn bulk_upsert(
     body: Bytes,
 ) -> ApiResult<Response> {
     let m = meta(&s, &name)?;
-    let state = s.clone();
+    let state = s;
     let meta2 = Arc::clone(&m);
     // Parsing and OGC validation are CPU-bound: run them on the blocking pool, in parallel.
     let features = tokio::task::spawn_blocking(move || -> ApiResult<Vec<NewFeature>> {

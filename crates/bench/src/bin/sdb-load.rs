@@ -17,7 +17,7 @@ use hyper::Method;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use rayon::prelude::*;
-use sdb_bench::http::Conn;
+use sdb_bench::http::{Conn, RawRequest, authority};
 use sdb_bench::{Generator, Kind, QuerySpec, Workload, env, histogram, queries, record, summarize};
 use sdb_geom::geojson::{write_geometry, write_json_string};
 use serde_json::json;
@@ -239,6 +239,13 @@ async fn drive(
     writes: Option<Arc<Vec<Req>>>,
     seed: u64,
 ) -> anyhow::Result<Outcome> {
+    // Requests are serialized once; each connection only writes bytes and parses responses.
+    let host = authority(url);
+    let raw = |rs: &[Req]| -> Arc<Vec<RawRequest>> {
+        Arc::new(rs.iter().map(|r| RawRequest::new(&host, &r.method, &r.path, r.body.as_deref(), &[])).collect())
+    };
+    let reqs = raw(&reqs);
+    let writes = writes.map(|w| raw(&w));
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let tasks: Vec<_> = (0..conns)
         .map(|ci| {
@@ -272,7 +279,7 @@ async fn drive(
                         i = (i + 1) % reqs.len();
                         &reqs[i]
                     };
-                    match c.send(r.method.clone(), &r.path, r.body.clone(), &[]).await {
+                    match c.send_raw(r, false).await {
                         Ok((status, body)) if status.is_success() => {
                             let ns = intended.elapsed().as_nanos() as u64;
                             if is_write {

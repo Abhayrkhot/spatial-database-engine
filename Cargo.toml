@@ -35,8 +35,8 @@ futures = "0.3.34"
 geo = "0.34.0"
 hdrhistogram = "7.6.0"
 http-body-util = "0.1"
+httparse = "1.10.1"
 hyper = { version = "1.13.1", features = ["client", "http1"] }
-hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "tokio"] }
 imbl = "7.0.2"
 itoa = "1.0.19"
 metrics = "0.25.1"
@@ -53,8 +53,8 @@ serde_json = { version = "1.0.157", features = ["raw_value"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net"] }
 tokio-postgres = { version = "0.7.19", features = ["runtime"] }
-tower = { version = "0.5.3", features = ["limit", "load-shed", "timeout", "util"] }
-tower-http = { version = "0.7.1", features = ["catch-panic", "compression-gzip", "limit", "request-id", "sensitive-headers", "timeout", "trace", "util"] }
+tower = { version = "0.5.3", features = ["util"] }
+tower-http = { version = "0.7.1", features = ["catch-panic", "compression-gzip", "limit", "timeout", "util"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json", "fmt"] }
 

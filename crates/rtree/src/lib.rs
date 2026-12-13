@@ -6,7 +6,9 @@
 //!   was already copied earlier in the same batch is mutated in place. This is what lets the
 //!   engine serve lock-free snapshot reads while a single writer applies updates.
 //! * **Cache-friendly nodes.** Entries live inline in the node allocation (fixed capacity `M`,
-//!   a const generic), so descending one level costs a single pointer dereference.
+//!   a const generic), so descending one level costs a single pointer dereference. Entry
+//!   rectangles are stored as four coordinate arrays, so a query tests all of a node's entries
+//!   in one vectorized pass and walks the resulting bit mask.
 //! * **R\* insertion.** ChooseSubtree minimises overlap enlargement at the leaf level and area
 //!   enlargement above it; overfull nodes are split with the R* margin/overlap heuristic.
 //! * **Deletion** condenses the tree: underfull nodes are dissolved and their entries (or whole
@@ -28,7 +30,7 @@ use std::sync::Arc;
 
 use arrayvec::ArrayVec;
 pub use nearest::NearestIter;
-use node::{Child, Entry, Node, Payload};
+use node::{Child, Entry, Kind, Node, Payload, Rects};
 pub use query::Iter;
 pub use rect::Rect;
 
@@ -58,7 +60,7 @@ impl Default for Params {
 }
 
 /// Persistent R*-tree mapping rectangles to items of type `T`, with at most `M` entries per
-/// node (at least 4).
+/// node (between 4 and 64).
 #[derive(Debug)]
 pub struct RTree<T, const M: usize = DEFAULT_FANOUT> {
     root: Arc<Node<T, M>>,
@@ -97,7 +99,7 @@ pub struct Stats {
 impl<T, const M: usize> RTree<T, M> {
     /// Minimum fill of a non-root node: 40% of the capacity, as recommended for the R*-tree.
     pub const MIN_ENTRIES: usize = {
-        assert!(M >= 4, "node capacity must be at least 4");
+        assert!(M >= 4 && M <= 64, "node capacity must be between 4 and 64");
         if M * 2 / 5 < 2 { 2 } else { M * 2 / 5 }
     };
 
@@ -147,16 +149,16 @@ impl<T, const M: usize> RTree<T, M> {
             leaf_entries: &mut usize,
             branch_entries: &mut usize,
         ) {
-            match n {
-                Node::Leaf(es) => {
+            match &n.kind {
+                Kind::Leaf(es) => {
                     s.leaves += 1;
                     *leaf_entries += es.len();
                 }
-                Node::Branch(cs) => {
+                Kind::Branch(cs) => {
                     s.branches += 1;
                     *branch_entries += cs.len();
                     for c in cs {
-                        walk(&c.node, s, leaf_entries, branch_entries);
+                        walk(c, s, leaf_entries, branch_entries);
                     }
                 }
             }
@@ -175,6 +177,7 @@ impl<T, const M: usize> RTree<T, M> {
     /// * every branch rectangle equals the exact union of its subtree,
     /// * all leaves are at the same depth (`height`),
     /// * every non-root node holds between `MIN_ENTRIES` and `M` entries,
+    /// * unused rectangle slots hold `Rect::EMPTY`,
     /// * the item count matches `len`.
     #[doc(hidden)]
     pub fn check_invariants(&self) -> Result<(), String> {
@@ -183,17 +186,20 @@ impl<T, const M: usize> RTree<T, M> {
             if !is_root && len < min {
                 return Err(format!("node at level {level} has {len} < min {min}"));
             }
-            match n {
-                Node::Leaf(es) => {
+            if let Some(i) = (len..M).find(|&i| n.rects.get(i) != Rect::EMPTY) {
+                return Err(format!("unused slot {i} at level {level} holds {:?}", n.rects.get(i)));
+            }
+            match &n.kind {
+                Kind::Leaf(es) => {
                     if level != 0 {
                         return Err(format!("leaf found at level {level}"));
                     }
-                    if let Some(e) = es.iter().find(|e| !e.rect.is_valid()) {
-                        return Err(format!("invalid rect {:?}", e.rect));
+                    if let Some(i) = (0..es.len()).find(|&i| !n.rects.get(i).is_valid()) {
+                        return Err(format!("invalid rect {:?}", n.rects.get(i)));
                     }
                     Ok(es.len())
                 }
-                Node::Branch(cs) => {
+                Kind::Branch(cs) => {
                     if level == 0 {
                         return Err("branch found at leaf level".into());
                     }
@@ -201,12 +207,12 @@ impl<T, const M: usize> RTree<T, M> {
                         return Err(format!("root branch has {} children", cs.len()));
                     }
                     let mut total = 0;
-                    for c in cs {
-                        let exact = c.node.rect();
-                        if exact != c.rect {
-                            return Err(format!("stale rect at level {level}: {:?} vs {:?}", c.rect, exact));
+                    for (i, c) in cs.iter().enumerate() {
+                        let (stored, exact) = (n.rects.get(i), c.rect());
+                        if exact != stored {
+                            return Err(format!("stale rect at level {level}: {stored:?} vs {exact:?}"));
                         }
-                        total += walk(&c.node, level - 1, false, min)?;
+                        total += walk(c, level - 1, false, min)?;
                     }
                     Ok(total)
                 }
@@ -240,10 +246,7 @@ impl<T: Clone, const M: usize> RTree<T, M> {
         let root = Arc::make_mut(&mut self.root);
         if let Some(sibling) = insert_rec(root, root_level, payload, target_level, &params) {
             let old = std::mem::replace(&mut self.root, Arc::new(Node::empty_leaf()));
-            let mut children = ArrayVec::new();
-            children.push(Child { rect: old.rect(), node: old });
-            children.push(sibling);
-            self.root = Arc::new(Node::Branch(children));
+            self.root = Arc::new(Node::branch([Child { rect: old.rect(), node: old }, sibling]));
             self.height += 1;
         }
     }
@@ -266,11 +269,11 @@ impl<T: Clone, const M: usize> RTree<T, M> {
             self.insert_payload(payload, level);
         }
         // A branch root with a single child is redundant: promote the child.
-        while let Node::Branch(cs) = &*self.root {
+        while let Kind::Branch(cs) = &self.root.kind {
             if cs.len() != 1 {
                 break;
             }
-            let only = Arc::clone(&cs[0].node);
+            let only = Arc::clone(&cs[0]);
             self.root = only;
             self.height -= 1;
         }
@@ -283,23 +286,38 @@ impl<T: Clone, const M: usize> RTree<T, M> {
     }
 }
 
-/// Appends `e` to a node's entries, splitting with the R* heuristic when the node is full.
-/// Returns the new sibling's entries after a split.
+/// Appends `(rect, e)` to a node's parallel arrays, splitting with the R* heuristic when the
+/// node is full. Returns the new sibling's entries after a split.
 fn push_or_split<E, const M: usize>(
+    rects: &mut Rects<M>,
     v: &mut ArrayVec<E, M>,
+    rect: Rect,
     e: E,
-    rect_of: impl Fn(&E) -> Rect,
-) -> Option<ArrayVec<E, M>> {
-    if let Err(overflow) = v.try_push(e) {
-        let min = if M * 2 / 5 < 2 { 2 } else { M * 2 / 5 };
-        let mut all: Vec<E> = Vec::with_capacity(M + 1);
-        all.extend(v.drain(..));
-        all.push(overflow.element());
-        let second = split::split(&mut all, rect_of, min);
-        v.extend(all);
-        return Some(second.into_iter().collect());
+) -> Option<Vec<(Rect, E)>> {
+    if !v.is_full() {
+        rects.set(v.len(), rect);
+        v.push(e);
+        return None;
     }
-    None
+    let min = if M * 2 / 5 < 2 { 2 } else { M * 2 / 5 };
+    let mut all: Vec<(Rect, E)> = Vec::with_capacity(M + 1);
+    all.extend(v.drain(..).enumerate().map(|(i, e)| (rects.get(i), e)));
+    all.push((rect, e));
+    let second = split::split(&mut all, |p| p.0, min);
+    *rects = Rects::EMPTY;
+    for (i, (r, e)) in all.into_iter().enumerate() {
+        rects.set(i, r);
+        v.push(e);
+    }
+    Some(second)
+}
+
+fn leaf_of<T, const M: usize>(entries: Vec<(Rect, T)>) -> Node<T, M> {
+    Node::leaf(entries.into_iter().map(|(rect, item)| Entry { rect, item }))
+}
+
+fn branch_of<T, const M: usize>(children: Vec<(Rect, Arc<Node<T, M>>)>) -> Node<T, M> {
+    Node::branch(children.into_iter().map(|(rect, node)| Child { rect, node }))
 }
 
 /// Inserts `payload` into the subtree rooted at `node` (which sits at `level`). Returns the new
@@ -311,39 +329,41 @@ fn insert_rec<T: Clone, const M: usize>(
     target: usize,
     p: &Params,
 ) -> Option<Child<T, M>> {
+    let Node { rects, kind } = node;
     if level == target {
-        let sibling = match (node, payload) {
-            (Node::Leaf(es), Payload::Item(e)) => push_or_split(es, e, |e| e.rect).map(Node::Leaf),
-            (Node::Branch(cs), Payload::Subtree(c)) => push_or_split(cs, c, |c| c.rect).map(Node::Branch),
+        let sibling = match (kind, payload) {
+            (Kind::Leaf(es), Payload::Item(e)) => push_or_split(rects, es, e.rect, e.item).map(leaf_of),
+            (Kind::Branch(cs), Payload::Subtree(c)) => push_or_split(rects, cs, c.rect, c.node).map(branch_of),
             _ => unreachable!("payload does not match the node kind at level {level}"),
         };
         return sibling.map(|n| Child { rect: n.rect(), node: Arc::new(n) });
     }
-    let Node::Branch(cs) = node else { unreachable!("reached a leaf above the target level") };
+    let Kind::Branch(cs) = kind else { unreachable!("reached a leaf above the target level") };
     let r = payload.rect();
-    let idx = choose_subtree(cs, &r, level == 1, p.choose_candidates);
-    let grown = cs[idx].rect.union(&r);
-    cs[idx].rect = grown;
-    let sibling = insert_rec(Arc::make_mut(&mut cs[idx].node), level - 1, payload, target, p)?;
-    cs[idx].rect = cs[idx].node.rect();
-    push_or_split(cs, sibling, |c| c.rect).map(|v| {
-        let n = Node::Branch(v);
+    let idx = choose_subtree(rects, cs.len(), &r, level == 1, p.choose_candidates);
+    rects.set(idx, rects.get(idx).union(&r));
+    let sibling = insert_rec(Arc::make_mut(&mut cs[idx]), level - 1, payload, target, p)?;
+    rects.set(idx, cs[idx].rect());
+    push_or_split(rects, cs, sibling.rect, sibling.node).map(|second| {
+        let n = branch_of(second);
         Child { rect: n.rect(), node: Arc::new(n) }
     })
 }
 
-/// R* ChooseSubtree.
-fn choose_subtree<T, const M: usize>(
-    cs: &[Child<T, M>],
+/// R* ChooseSubtree over the first `len` slots of `rects`.
+fn choose_subtree<const M: usize>(
+    rects: &Rects<M>,
+    len: usize,
     r: &Rect,
     children_are_leaves: bool,
     candidates: usize,
 ) -> usize {
     // A child that already covers `r` needs no enlargement and adds no overlap.
     let mut covering: Option<(f64, usize)> = None;
-    for (i, c) in cs.iter().enumerate() {
-        if c.rect.contains(r) {
-            let area = c.rect.area();
+    for i in 0..len {
+        let c = rects.get(i);
+        if c.contains(r) {
+            let area = c.area();
             if covering.is_none_or(|(a, _)| area < a) {
                 covering = Some((area, i));
             }
@@ -355,8 +375,9 @@ fn choose_subtree<T, const M: usize>(
 
     if !children_are_leaves || candidates <= 1 {
         let mut best = (f64::INFINITY, f64::INFINITY, 0usize);
-        for (i, c) in cs.iter().enumerate() {
-            let (enl, area) = (c.rect.enlargement(r), c.rect.area());
+        for i in 0..len {
+            let c = rects.get(i);
+            let (enl, area) = (c.enlargement(r), c.area());
             if enl < best.0 || (enl == best.0 && area < best.1) {
                 best = (enl, area, i);
             }
@@ -366,7 +387,7 @@ fn choose_subtree<T, const M: usize>(
 
     // Leaf level: least overlap enlargement among the `candidates` children that need the least
     // area enlargement.
-    let mut order: ArrayVec<(f64, usize), M> = cs.iter().enumerate().map(|(i, c)| (c.rect.enlargement(r), i)).collect();
+    let mut order: ArrayVec<(f64, usize), M> = (0..len).map(|i| (rects.get(i).enlargement(r), i)).collect();
     let k = candidates.min(order.len());
     if k < order.len() {
         order.select_nth_unstable_by(k - 1, |a, b| a.0.total_cmp(&b.0));
@@ -374,12 +395,13 @@ fn choose_subtree<T, const M: usize>(
     }
     let mut best = (f64::INFINITY, f64::INFINITY, f64::INFINITY, 0usize);
     for &(enl, i) in &order {
-        let before = cs[i].rect;
+        let before = rects.get(i);
         let after = before.union(r);
         let mut delta = 0.0;
-        for (j, c) in cs.iter().enumerate() {
+        for j in 0..len {
             if j != i {
-                delta += after.overlap_area(&c.rect) - before.overlap_area(&c.rect);
+                let c = rects.get(j);
+                delta += after.overlap_area(&c) - before.overlap_area(&c);
             }
         }
         let area = before.area();
@@ -396,19 +418,19 @@ fn find_path<T, const M: usize>(
     pred: &mut impl FnMut(&T) -> bool,
     path: &mut Vec<usize>,
 ) -> bool {
-    match node {
-        Node::Leaf(es) => match es.iter().position(|e| e.rect == *rect && pred(&e.item)) {
+    match &node.kind {
+        Kind::Leaf(es) => match (0..es.len()).find(|&i| node.rects.get(i) == *rect && pred(&es[i])) {
             Some(i) => {
                 path.push(i);
                 true
             }
             None => false,
         },
-        Node::Branch(cs) => {
+        Kind::Branch(cs) => {
             for (i, c) in cs.iter().enumerate() {
-                if c.rect.contains(rect) {
+                if node.rects.get(i).contains(rect) {
                     path.push(i);
-                    if find_path(&c.node, rect, pred, path) {
+                    if find_path(c, rect, pred, path) {
                         return true;
                     }
                     path.pop();
@@ -428,23 +450,36 @@ fn remove_rec<T: Clone, const M: usize>(
     min: usize,
     orphans: &mut Vec<(usize, Payload<T, M>)>,
 ) -> T {
-    match node {
-        Node::Leaf(es) => es.swap_remove(path[0]).item,
-        Node::Branch(cs) => {
-            let i = path[0];
-            let child = Arc::make_mut(&mut cs[i].node);
+    let Node { rects, kind } = node;
+    let i = path[0];
+    match kind {
+        Kind::Leaf(es) => {
+            rects.swap_remove(i, es.len());
+            es.swap_remove(i)
+        }
+        Kind::Branch(cs) => {
+            let child = Arc::make_mut(&mut cs[i]);
             let item = remove_rec(child, level - 1, &path[1..], min, orphans);
             if child.len() < min {
-                let removed = cs.swap_remove(i);
+                rects.swap_remove(i, cs.len());
                 // The child was made unique above, so this never clones.
-                match Arc::unwrap_or_clone(removed.node) {
-                    Node::Leaf(es) => orphans.extend(es.into_iter().map(|e| (0, Payload::Item(e)))),
-                    Node::Branch(grand) => {
-                        orphans.extend(grand.into_iter().map(|c| (level - 1, Payload::Subtree(c))));
-                    }
+                let Node { rects: child_rects, kind: child_kind } = Arc::unwrap_or_clone(cs.swap_remove(i));
+                match child_kind {
+                    Kind::Leaf(es) => orphans.extend(
+                        es.into_iter()
+                            .enumerate()
+                            .map(|(j, item)| (0, Payload::Item(Entry { rect: child_rects.get(j), item }))),
+                    ),
+                    Kind::Branch(grand) => orphans.extend(
+                        grand
+                            .into_iter()
+                            .enumerate()
+                            .map(|(j, node)| (level - 1, Payload::Subtree(Child { rect: child_rects.get(j), node }))),
+                    ),
                 }
             } else {
-                cs[i].rect = cs[i].node.rect();
+                let r = child.rect();
+                rects.set(i, r);
             }
             item
         }

@@ -1,8 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! The HTTP API end to end, in process, on in-memory storage.
 
-use std::sync::Arc;
-
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -16,11 +14,7 @@ use tower::ServiceExt;
 async fn app() -> Router {
     let engine = Engine::start(MemStorage::new(), EngineConfig::default()).unwrap();
     engine.wait_ready().await.unwrap();
-    api::router(AppState {
-        engine,
-        cfg: Arc::new(ApiConfig { default_limit: 100, max_limit: 1000, max_id_len: 64 }),
-        metrics: None,
-    })
+    api::router(AppState::new(engine, ApiConfig { default_limit: 100, max_limit: 1000, max_id_len: 64 }, None))
 }
 
 struct Resp {

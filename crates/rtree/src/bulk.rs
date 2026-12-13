@@ -40,10 +40,10 @@ impl<T: Clone + Send + Sync, const M: usize> RTree<T, M> {
             panic!("invalid rectangle {r:?}");
         }
         let entries: Vec<Entry<T>> = items.into_iter().map(|(rect, item)| Entry { rect, item }).collect();
-        let mut level = pack::<_, T, M>(entries, |e| e.rect, Node::Leaf);
+        let mut level = pack::<_, T, M>(entries, |e| e.rect, |v| Node::leaf(v));
         let mut height = 1;
         while level.len() > 1 {
-            level = pack::<_, T, M>(level, |c| c.rect, Node::Branch);
+            level = pack::<_, T, M>(level, |c| c.rect, |v| Node::branch(v));
             height += 1;
         }
         let root = level.pop().map(|c| c.node).unwrap_or_else(|| Arc::new(Node::empty_leaf()));

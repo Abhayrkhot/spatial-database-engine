@@ -1,6 +1,6 @@
 use std::ops::ControlFlow;
 
-use crate::node::{Entry, Node};
+use crate::node::{Kind, Node, for_each_bit, live};
 use crate::{RTree, Rect};
 
 impl<T, const M: usize> RTree<T, M> {
@@ -11,7 +11,7 @@ impl<T, const M: usize> RTree<T, M> {
     /// testing their entries.
     pub fn search<'a, F>(&'a self, query: &Rect, mut f: F) -> ControlFlow<()>
     where
-        F: FnMut(&'a Rect, &'a T) -> ControlFlow<()>,
+        F: FnMut(&Rect, &'a T) -> ControlFlow<()>,
     {
         if self.len == 0 {
             return ControlFlow::Continue(());
@@ -41,50 +41,37 @@ impl<T, const M: usize> RTree<T, M> {
 
     /// All items in index order.
     pub fn iter(&self) -> Iter<'_, T, M> {
-        Iter { stack: vec![&*self.root], leaf: [].iter() }
+        Iter { stack: vec![&*self.root], leaf: None, pos: 0 }
     }
 }
 
 fn search_rec<'a, T, F, const M: usize>(node: &'a Node<T, M>, q: &Rect, f: &mut F) -> ControlFlow<()>
 where
-    F: FnMut(&'a Rect, &'a T) -> ControlFlow<()>,
+    F: FnMut(&Rect, &'a T) -> ControlFlow<()>,
 {
-    match node {
-        Node::Leaf(es) => {
-            for e in es {
-                if e.rect.intersects(q) {
-                    f(&e.rect, &e.item)?;
-                }
-            }
-        }
-        Node::Branch(cs) => {
-            for c in cs {
-                if c.rect.intersects(q) {
-                    if q.contains(&c.rect) {
-                        visit_all(&c.node, f)?;
-                    } else {
-                        search_rec(&c.node, q, f)?;
-                    }
-                }
-            }
+    let hits = node.rects.intersecting(q) & live(node.len());
+    match &node.kind {
+        Kind::Leaf(es) => for_each_bit(hits, |i| f(&node.rects.get(i), &es[i])),
+        Kind::Branch(cs) => {
+            let inside = node.rects.inside(q) & hits;
+            for_each_bit(hits, |i| if (inside >> i) & 1 == 1 { visit_all(&cs[i], f) } else { search_rec(&cs[i], q, f) })
         }
     }
-    ControlFlow::Continue(())
 }
 
 fn visit_all<'a, T, F, const M: usize>(node: &'a Node<T, M>, f: &mut F) -> ControlFlow<()>
 where
-    F: FnMut(&'a Rect, &'a T) -> ControlFlow<()>,
+    F: FnMut(&Rect, &'a T) -> ControlFlow<()>,
 {
-    match node {
-        Node::Leaf(es) => {
-            for e in es {
-                f(&e.rect, &e.item)?;
+    match &node.kind {
+        Kind::Leaf(es) => {
+            for (i, e) in es.iter().enumerate() {
+                f(&node.rects.get(i), e)?;
             }
         }
-        Node::Branch(cs) => {
+        Kind::Branch(cs) => {
             for c in cs {
-                visit_all(&c.node, f)?;
+                visit_all(c, f)?;
             }
         }
     }
@@ -95,20 +82,33 @@ where
 #[derive(Debug)]
 pub struct Iter<'a, T, const M: usize = { crate::DEFAULT_FANOUT }> {
     stack: Vec<&'a Node<T, M>>,
-    leaf: std::slice::Iter<'a, Entry<T>>,
+    /// The leaf being emitted and the next entry in it.
+    leaf: Option<&'a Node<T, M>>,
+    pos: usize,
 }
 
 impl<'a, T, const M: usize> Iterator for Iter<'a, T, M> {
-    type Item = (&'a Rect, &'a T);
+    type Item = (Rect, &'a T);
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            if let Some(e) = self.leaf.next() {
-                return Some((&e.rect, &e.item));
+            if let Some(n) = self.leaf {
+                if let Kind::Leaf(es) = &n.kind
+                    && let Some(e) = es.get(self.pos)
+                {
+                    let r = n.rects.get(self.pos);
+                    self.pos += 1;
+                    return Some((r, e));
+                }
+                self.leaf = None;
             }
-            match self.stack.pop()? {
-                Node::Leaf(es) => self.leaf = es.iter(),
-                Node::Branch(cs) => self.stack.extend(cs.iter().map(|c| &*c.node)),
+            let n = self.stack.pop()?;
+            match &n.kind {
+                Kind::Leaf(_) => {
+                    self.leaf = Some(n);
+                    self.pos = 0;
+                }
+                Kind::Branch(cs) => self.stack.extend(cs.iter().map(|c| &**c)),
             }
         }
     }
