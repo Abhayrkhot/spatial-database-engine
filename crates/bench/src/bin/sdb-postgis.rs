@@ -178,7 +178,16 @@ async fn run_pg(c: &Client, p: &Prepared, q: &QuerySpec) -> Result<Vec<tokio_pos
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn query(a: &Args, workload: Workload, n: u64, conns: usize, seconds: u64, window: f64, k: usize, output: &str) -> anyhow::Result<()> {
+async fn query(
+    a: &Args,
+    workload: Workload,
+    n: u64,
+    conns: usize,
+    seconds: u64,
+    window: f64,
+    k: usize,
+    output: &str,
+) -> anyhow::Result<()> {
     let g = Generator::new(a.kind, a.seed);
     // Same seed offset as sdb-load, so both systems answer the same queries in the same order.
     let specs = Arc::new(queries(g.world(), workload, 50_000, window, k, n, a.seed + 7));
@@ -237,12 +246,18 @@ async fn sdbd_ids(c: &mut Conn, collection: &str, q: &QuerySpec) -> anyhow::Resu
             let mut buf = Vec::new();
             write_geometry(&mut buf, g);
             let geometry: serde_json::Value = serde_json::from_slice(&buf)?;
-            (Method::POST, format!("{base}/search"), Some(json!({"geometry": geometry, "limit": 100_000, "output": "ids"})))
+            (
+                Method::POST,
+                format!("{base}/search"),
+                Some(json!({"geometry": geometry, "limit": 100_000, "output": "ids"})),
+            )
         }
         QuerySpec::WithinDistance { x, y, d } => (
             Method::POST,
             format!("{base}/search"),
-            Some(json!({"within_distance": {"geometry": {"type": "Point", "coordinates": [x, y]}, "distance": d}, "limit": 100_000, "output": "ids"})),
+            Some(
+                json!({"within_distance": {"geometry": {"type": "Point", "coordinates": [x, y]}, "distance": d}, "limit": 100_000, "output": "ids"}),
+            ),
         ),
         QuerySpec::Get(_) => anyhow::bail!("not verified"),
     };
@@ -250,8 +265,12 @@ async fn sdbd_ids(c: &mut Conn, collection: &str, q: &QuerySpec) -> anyhow::Resu
     anyhow::ensure!(status.is_success(), "{status}: {}", String::from_utf8_lossy(&resp));
     let v: serde_json::Value = serde_json::from_slice(&resp)?;
     anyhow::ensure!(v["truncated"] == false, "sdbd truncated the result");
-    let ids = v["ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default();
-    let dists = v["distances"].as_array().map(|a| a.iter().filter_map(serde_json::Value::as_f64).collect()).unwrap_or_default();
+    let ids = v["ids"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+    let dists =
+        v["distances"].as_array().map(|a| a.iter().filter_map(serde_json::Value::as_f64).collect()).unwrap_or_default();
     Ok((ids, dists))
 }
 
@@ -280,7 +299,8 @@ async fn verify(a: &Args, url: &str, collection: &str, n: u64, per_workload: usi
             let ok = if let QuerySpec::Nearest { .. } = q {
                 // Ties make the ids ambiguous; the sorted distances are not.
                 let theirs: Vec<f64> = rows.iter().map(|r| r.get::<_, f64>(1)).collect();
-                theirs.len() == dists.len() && theirs.iter().zip(&dists).all(|(a, b)| (a - b).abs() <= 1e-9 * a.abs().max(1.0))
+                theirs.len() == dists.len()
+                    && theirs.iter().zip(&dists).all(|(a, b)| (a - b).abs() <= 1e-9 * a.abs().max(1.0))
             } else {
                 let theirs: BTreeSet<String> = rows.iter().map(|r| r.get::<_, String>(0)).collect();
                 theirs == ids.into_iter().collect::<BTreeSet<_>>()
@@ -306,7 +326,8 @@ async fn verify(a: &Args, url: &str, collection: &str, n: u64, per_workload: usi
 
 fn main() -> anyhow::Result<()> {
     let a = Args::parse();
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(a.client_threads.max(1)).enable_all().build()?;
+    let rt =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(a.client_threads.max(1)).enable_all().build()?;
     rt.block_on(async {
         match &a.cmd {
             Cmd::Load { n } => load(&a, *n).await,

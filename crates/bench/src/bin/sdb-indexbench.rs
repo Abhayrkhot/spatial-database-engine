@@ -135,7 +135,14 @@ fn brute(features: &[FeatureRef], spec: &QuerySpec) -> usize {
     }
 }
 
-fn latency(args: &Args, kind: Kind, sizes: &[u64], n_queries: usize, n_brute: usize, windows: &[f64]) -> anyhow::Result<()> {
+fn latency(
+    args: &Args,
+    kind: Kind,
+    sizes: &[u64],
+    n_queries: usize,
+    n_brute: usize,
+    windows: &[f64],
+) -> anyhow::Result<()> {
     for &n in sizes {
         let t = Instant::now();
         let features = build(kind, n, args.seed);
@@ -224,14 +231,18 @@ async fn scaling(
     // Compiled queries hold geo's prepared geometries (not Sync), so threads share the specs and
     // compile their own copies.
     let specs: Arc<Vec<QuerySpec>> = Arc::new(queries(g.world(), workload, 20_000, window, 10, size, args.seed + 2));
-    record(args.out.as_deref(), &json!({"bench": "scaling_setup", "kind": kind, "n": size, "engine_recovery_s": recovery_s}))?;
+    record(
+        args.out.as_deref(),
+        &json!({"bench": "scaling_setup", "kind": kind, "n": size, "engine_recovery_s": recovery_s}),
+    )?;
 
     for with_writer in [false, true] {
         for &t in threads {
             let stop = Arc::new(AtomicBool::new(false));
             let written = Arc::new(AtomicU64::new(0));
             let writer = with_writer.then(|| {
-                let (engine, stop, written, g) = (engine.clone(), Arc::clone(&stop), Arc::clone(&written), Generator::new(kind, args.seed));
+                let (engine, stop, written, g) =
+                    (engine.clone(), Arc::clone(&stop), Arc::clone(&written), Generator::new(kind, args.seed));
                 tokio::spawn(async move {
                     let mut i = 0u64;
                     while !stop.load(Ordering::Relaxed) {
@@ -244,7 +255,8 @@ async fn scaling(
                                 let id = format!("f{}", i % size);
                                 WriteOp::Upsert {
                                     collection: "bench".into(),
-                                    feature: NewFeature::new(id, src.geometry, Some(src.properties)).expect("non-empty"),
+                                    feature: NewFeature::new(id, src.geometry, Some(src.properties))
+                                        .expect("non-empty"),
                                     precondition: Precondition::None,
                                 }
                             })
@@ -269,7 +281,8 @@ async fn scaling(
                             for _ in 0..64 {
                                 i = (i + 1) % qs.len();
                                 let start = Instant::now();
-                                let n = engine.with_snapshot("bench", |s| s.query(&qs[i], usize::MAX).count).unwrap_or(0);
+                                let n =
+                                    engine.with_snapshot("bench", |s| s.query(&qs[i], usize::MAX).count).unwrap_or(0);
                                 let _ = h.record(start.elapsed().as_nanos() as u64);
                                 results += n as u64;
                             }
@@ -311,15 +324,8 @@ fn main() -> anyhow::Result<()> {
         Cmd::Latency { kind, sizes, queries, brute_queries, windows } => {
             latency(&args, *kind, sizes, *queries, *brute_queries, windows)
         }
-        Cmd::Scaling { kind, size, threads, seconds, workload, window, write_batch } => rt.block_on(scaling(
-            &args,
-            *kind,
-            *size,
-            threads,
-            *seconds,
-            *workload,
-            *window,
-            *write_batch,
-        )),
+        Cmd::Scaling { kind, size, threads, seconds, workload, window, write_batch } => {
+            rt.block_on(scaling(&args, *kind, *size, threads, *seconds, *workload, *window, *write_batch))
+        }
     }
 }

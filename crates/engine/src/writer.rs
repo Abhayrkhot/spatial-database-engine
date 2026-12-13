@@ -286,7 +286,12 @@ impl<S: Storage> Writer<S> {
 
 /// Moves queued write commands into `group` until it holds `max_ops` operations. A queued
 /// non-write command is parked in `pending` and ends the group.
-fn take_queued(rx: &mut mpsc::Receiver<Command>, group: &mut Vec<Command>, max_ops: usize, pending: &mut Option<Command>) {
+fn take_queued(
+    rx: &mut mpsc::Receiver<Command>,
+    group: &mut Vec<Command>,
+    max_ops: usize,
+    pending: &mut Option<Command>,
+) {
     let mut ops: usize = group.iter().map(op_count).sum();
     while ops < max_ops {
         match rx.try_recv() {

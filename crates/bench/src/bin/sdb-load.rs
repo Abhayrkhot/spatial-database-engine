@@ -195,7 +195,10 @@ async fn ingest(a: &Args, n: u64, batch: usize, conns: usize, fresh: bool) -> an
                     }
                     h.record(t.elapsed().as_nanos() as u64)?;
                     let v: serde_json::Value = serde_json::from_slice(&resp)?;
-                    created.fetch_add(v["created"].as_u64().unwrap_or(0) + v["updated"].as_u64().unwrap_or(0), Ordering::Relaxed);
+                    created.fetch_add(
+                        v["created"].as_u64().unwrap_or(0) + v["updated"].as_u64().unwrap_or(0),
+                        Ordering::Relaxed,
+                    );
                 }
                 anyhow::Ok(h)
             })
@@ -272,7 +275,11 @@ async fn drive(
                     match c.send(r.method.clone(), &r.path, r.body.clone(), &[]).await {
                         Ok((status, body)) if status.is_success() => {
                             let ns = intended.elapsed().as_nanos() as u64;
-                            if is_write { hw.record(ns)? } else { hr.record(ns)? }
+                            if is_write {
+                                hw.record(ns)?
+                            } else {
+                                hr.record(ns)?
+                            }
                             bytes += body.len() as u64;
                         }
                         Ok(_) => errors += 1,
@@ -303,7 +310,8 @@ async fn drive(
 
 fn main() -> anyhow::Result<()> {
     let a = Args::parse();
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(a.client_threads.max(1)).enable_all().build()?;
+    let rt =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(a.client_threads.max(1)).enable_all().build()?;
     rt.block_on(async {
         match &a.cmd {
             Cmd::Ingest { n, batch, conns, fresh } => ingest(&a, *n, *batch, *conns, *fresh).await,

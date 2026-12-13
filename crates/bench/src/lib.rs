@@ -95,7 +95,8 @@ pub struct GenFeature {
     pub properties: String,
 }
 
-const CATEGORIES: [&str; 8] = ["residential", "commercial", "industrial", "park", "water", "school", "hospital", "road"];
+const CATEGORIES: [&str; 8] =
+    ["residential", "commercial", "industrial", "park", "water", "school", "hospital", "road"];
 
 impl Generator {
     pub fn new(kind: Kind, seed: u64) -> Self {
@@ -171,10 +172,18 @@ fn star_polygon(rng: &mut StdRng, cx: f64, cy: f64, r: f64) -> Geometry {
 #[derive(Debug, Clone)]
 pub enum QuerySpec {
     BBox(Rect),
-    Nearest { x: f64, y: f64, k: usize },
+    Nearest {
+        x: f64,
+        y: f64,
+        k: usize,
+    },
     /// Features intersecting a polygon.
     Intersects(Geometry),
-    WithinDistance { x: f64, y: f64, d: f64 },
+    WithinDistance {
+        x: f64,
+        y: f64,
+        d: f64,
+    },
     Get(String),
 }
 
@@ -194,7 +203,15 @@ pub enum Workload {
 }
 
 /// Pre-generates `n` queries for a workload.
-pub fn queries(world: &World, workload: Workload, n: usize, window: f64, k: usize, ids: u64, seed: u64) -> Vec<QuerySpec> {
+pub fn queries(
+    world: &World,
+    workload: Workload,
+    n: usize,
+    window: f64,
+    k: usize,
+    ids: u64,
+    seed: u64,
+) -> Vec<QuerySpec> {
     let mut rng = StdRng::seed_from_u64(seed ^ 0x0000_0123_4567);
     (0..n)
         .map(|_| {

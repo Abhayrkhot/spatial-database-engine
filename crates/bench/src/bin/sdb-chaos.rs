@@ -50,7 +50,8 @@ enum Cmd {
 }
 
 async fn put(c: &mut Conn, path: &str, body: Bytes) -> anyhow::Result<Option<u64>> {
-    let (status, resp) = tokio::time::timeout(Duration::from_secs(3), c.send(Method::PUT, path, Some(body), &[])).await??;
+    let (status, resp) =
+        tokio::time::timeout(Duration::from_secs(3), c.send(Method::PUT, path, Some(body), &[])).await??;
     if !status.is_success() {
         return Ok(None);
     }

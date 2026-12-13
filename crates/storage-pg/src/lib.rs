@@ -29,10 +29,8 @@ use tracing::{debug, info, warn};
 const WRITER_LOCK: i64 = 0x5344_425f_5752_4954; // "SDB_WRIT"
 const MIGRATION_LOCK: i64 = 0x5344_425f_4d49_4752; // "SDB_MIGR"
 
-const MIGRATIONS: &[(i32, &str)] = &[
-    (1, include_str!("../migrations/0001_init.sql")),
-    (2, include_str!("../migrations/0002_parallel_commit.sql")),
-];
+const MIGRATIONS: &[(i32, &str)] =
+    &[(1, include_str!("../migrations/0001_init.sql")), (2, include_str!("../migrations/0002_parallel_commit.sql"))];
 
 /// Batches smaller than this commit on one connection: below it, a parallel commit saves less
 /// than it costs.
@@ -67,7 +65,11 @@ pub struct PgOptions {
 impl Default for PgOptions {
     fn default() -> Self {
         let cores = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
-        PgOptions { load_parallelism: cores.clamp(1, 16), commit_connections: cores.clamp(1, 8), min_rows_per_stream: 50_000 }
+        PgOptions {
+            load_parallelism: cores.clamp(1, 16),
+            commit_connections: cores.clamp(1, 8),
+            min_rows_per_stream: 50_000,
+        }
     }
 }
 
@@ -502,7 +504,14 @@ async fn shard_txn(
     let versions = async { if vc.is_empty() { Ok(0) } else { c.execute(&st.versions, &[&vc, &vv, &n]).await } };
     let commit = c.batch_execute("COMMIT");
     let (b, f, u, d, v, cm) = futures::join!(begin, fence, upsert, delete, versions, commit);
-    for (stage, r) in [("begin", b), ("fence", f.map(|_| ())), ("upsert", u.map(|_| ())), ("delete", d.map(|_| ())), ("versions", v.map(|_| ())), ("commit", cm)] {
+    for (stage, r) in [
+        ("begin", b),
+        ("fence", f.map(|_| ())),
+        ("upsert", u.map(|_| ())),
+        ("delete", d.map(|_| ())),
+        ("versions", v.map(|_| ())),
+        ("commit", cm),
+    ] {
         if let Err(e) = r {
             warn!(error = %e, stage, shard = n, "commit failed");
             return Err(other(stage, e));
