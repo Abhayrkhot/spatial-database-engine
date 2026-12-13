@@ -126,8 +126,9 @@ impl CollectionState {
         CollectionState { meta, tree: RTree::new(), by_id: IdIndex::new(), last_version: 0 }
     }
 
-    /// Builds a state from recovered features with STR bulk loading.
-    pub(crate) fn from_features(meta: Arc<CollectionMeta>, features: Vec<FeatureRef>, last_version: u64) -> Self {
+    /// Builds a state from features (distinct ids) with STR bulk loading. Used by recovery,
+    /// and by benchmarks that need a large collection without going through the writer.
+    pub fn from_features(meta: Arc<CollectionMeta>, features: Vec<FeatureRef>, last_version: u64) -> Self {
         let max_version = features.iter().map(|f| f.version).max().unwrap_or(0);
         let (by_id, tree) = rayon::join(
             || IdIndex::build(&features),

@@ -91,6 +91,18 @@ impl MemStorage {
         Self::default()
     }
 
+    /// Adds a collection with existing features, as if loaded from durable storage. Benchmarks
+    /// use it to start an engine on a large dataset through the normal recovery path.
+    pub fn seed(&self, name: &str, features: Vec<FeatureRef>) -> CollectionMeta {
+        let mut d = self.data();
+        d.next_id += 1;
+        let meta = CollectionMeta { id: d.next_id, name: name.into(), extent: None, created_at_ms: now_ms() };
+        let last = features.iter().map(|f| f.version).max().unwrap_or(0);
+        d.collections.insert(meta.id, (meta.clone(), last));
+        d.features.insert(meta.id, features.into_iter().map(|f| (Arc::clone(&f.id), f)).collect());
+        meta
+    }
+
     pub fn fail_next_commit(&self) {
         self.fail_next.store(true, Ordering::SeqCst);
     }
