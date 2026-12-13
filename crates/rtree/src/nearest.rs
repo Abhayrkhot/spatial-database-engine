@@ -7,9 +7,9 @@ use crate::{RTree, Rect};
 enum Kind<'a, T, const M: usize> {
     Node(&'a Node<T, M>),
     /// Leaf entry `i` keyed by its bounding-box distance (a lower bound of the exact distance).
-    Candidate(&'a Rects<M>, usize, &'a T),
-    /// Leaf entry keyed by its exact distance.
-    Exact(Rect, &'a T),
+    Candidate(&'a Rects<M>, u32, &'a T),
+    /// Leaf entry `i` keyed by its exact distance.
+    Exact(&'a Rects<M>, u32, &'a T),
 }
 
 struct HeapItem<'a, T, const M: usize> {
@@ -90,7 +90,7 @@ where
             NodeKind::Leaf(es) => {
                 for (i, e) in es.iter().enumerate() {
                     if d[i] <= max {
-                        self.heap.push(HeapItem { dist2: d[i], kind: Kind::Candidate(&node.rects, i, e) });
+                        self.heap.push(HeapItem { dist2: d[i], kind: Kind::Candidate(&node.rects, i as u32, e) });
                     }
                 }
             }
@@ -116,7 +116,7 @@ where
             match top.kind {
                 Kind::Node(n) => self.push_children(n),
                 Kind::Candidate(rects, i, item) => {
-                    let rect = rects.get(i);
+                    let rect = rects.get(i as usize);
                     let d = (self.exact)(&rect, item);
                     self.refined += 1;
                     debug_assert!(d + 1e-9 * d.max(1.0) >= top.dist2, "exact distance below its lower bound");
@@ -127,9 +127,9 @@ where
                     if self.heap.peek().is_none_or(|next| d <= next.dist2) {
                         return Some((d, rect, item));
                     }
-                    self.heap.push(HeapItem { dist2: d, kind: Kind::Exact(rect, item) });
+                    self.heap.push(HeapItem { dist2: d, kind: Kind::Exact(rects, i, item) });
                 }
-                Kind::Exact(rect, item) => return Some((top.dist2, rect, item)),
+                Kind::Exact(rects, i, item) => return Some((top.dist2, rects.get(i as usize), item)),
             }
         }
         None
@@ -184,10 +184,10 @@ impl<T, const M: usize> RTree<T, M> {
         }
         let max_dist2 = if max_dist.is_finite() { max_dist * max_dist } else { f64::INFINITY };
         // Max-heap of the best k so far; the top is the current k-th best.
-        let mut best: BinaryHeap<Best<'_, T>> = BinaryHeap::with_capacity(k + 1);
+        let mut best: BinaryHeap<Best<'_, T, M>> = BinaryHeap::with_capacity(k + 1);
         let mut queue: BinaryHeap<Pending<'_, T, M>> = BinaryHeap::with_capacity(64);
         queue.push(Pending { dist2: 0.0, node: &self.root });
-        let bound = |best: &BinaryHeap<Best<'_, T>>| {
+        let bound = |best: &BinaryHeap<Best<'_, T, M>>| {
             if best.len() < k { max_dist2 } else { best.peek().map_or(max_dist2, |b| b.dist2) }
         };
         while let Some(Pending { dist2, node }) = queue.pop() {
@@ -210,7 +210,7 @@ impl<T, const M: usize> RTree<T, M> {
                         if d > limit || (full && d >= limit) {
                             continue;
                         }
-                        best.push(Best { dist2: d, rect, item });
+                        best.push(Best { dist2: d, rects: &node.rects, i: i as u32, item });
                         if best.len() > k {
                             best.pop();
                         }
@@ -228,7 +228,8 @@ impl<T, const M: usize> RTree<T, M> {
                 }
             }
         }
-        let mut out: Vec<(f64, Rect, &T)> = best.into_iter().map(|b| (b.dist2, b.rect, b.item)).collect();
+        let mut out: Vec<(f64, Rect, &T)> =
+            best.into_iter().map(|b| (b.dist2, b.rects.get(b.i as usize), b.item)).collect();
         out.sort_by(|a, b| a.0.total_cmp(&b.0));
         out
     }
@@ -258,25 +259,26 @@ impl<T, const M: usize> Ord for Pending<'_, T, M> {
 }
 
 /// A result candidate in [`RTree::nearest_k_by`], ordered so the max-heap keeps the farthest on
-/// top.
-struct Best<'a, T> {
+/// top. Refers to its leaf slot instead of copying the rectangle, which keeps heap moves small.
+struct Best<'a, T, const M: usize> {
     dist2: f64,
-    rect: Rect,
+    rects: &'a Rects<M>,
+    i: u32,
     item: &'a T,
 }
 
-impl<T> PartialEq for Best<'_, T> {
+impl<T, const M: usize> PartialEq for Best<'_, T, M> {
     fn eq(&self, other: &Self) -> bool {
         self.dist2.total_cmp(&other.dist2) == Ordering::Equal
     }
 }
-impl<T> Eq for Best<'_, T> {}
-impl<T> PartialOrd for Best<'_, T> {
+impl<T, const M: usize> Eq for Best<'_, T, M> {}
+impl<T, const M: usize> PartialOrd for Best<'_, T, M> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
-impl<T> Ord for Best<'_, T> {
+impl<T, const M: usize> Ord for Best<'_, T, M> {
     fn cmp(&self, other: &Self) -> Ordering {
         self.dist2.total_cmp(&other.dist2)
     }
