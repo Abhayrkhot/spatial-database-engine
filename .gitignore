@@ -1,0 +1,7 @@
+/target
+/results/raw/*.tmp
+/data
+.DS_Store
+*.profraw
+perf.data*
+flamegraph*.svg

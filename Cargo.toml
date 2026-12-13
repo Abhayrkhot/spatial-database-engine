@@ -1,0 +1,71 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Abhayrkhot/spatial-database-engine"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+
+[workspace.dependencies]
+sdb-rtree = { path = "crates/rtree" }
+sdb-geom = { path = "crates/geom" }
+sdb-engine = { path = "crates/engine" }
+sdb-storage-pg = { path = "crates/storage-pg" }
+
+anyhow = "1.0.105"
+arc-swap = "1.9.5"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "matched-path"] }
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+futures = "0.3.34"
+geo = "0.34.0"
+hdrhistogram = "7.6.0"
+http-body-util = "0.1"
+hyper = { version = "1.13.1", features = ["client", "http1"] }
+hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "tokio"] }
+imbl = "7.0.2"
+itoa = "1.0.19"
+metrics = "0.25.1"
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
+mimalloc = "0.1.52"
+proptest = "1.12.0"
+rand = "0.10.5"
+rand_distr = "0.6.0"
+rayon = "1.12.0"
+rstar = "0.14.0"
+ryu = "1.0.23"
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net"] }
+tokio-postgres = { version = "0.7.19", features = ["runtime"] }
+tower = { version = "0.5.3", features = ["limit", "load-shed", "timeout", "util"] }
+tower-http = { version = "0.7.1", features = ["catch-panic", "compression-gzip", "limit", "request-id", "sensitive-headers", "timeout", "trace", "util"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json", "fmt"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+debug = "line-tables-only"
+
+[profile.bench]
+inherits = "release"
+
+# Tests run optimized: the property tests drive the tree through hundreds of thousands of operations.
+[profile.test]
+opt-level = 2
