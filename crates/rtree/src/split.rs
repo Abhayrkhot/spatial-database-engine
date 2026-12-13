@@ -22,72 +22,82 @@ fn key(r: &Rect, k: Key) -> f64 {
     }
 }
 
-fn sort_by_key<E>(entries: &mut [E], rect_of: &impl Fn(&E) -> Rect, k: Key) {
-    entries.sort_unstable_by(|a, b| key(&rect_of(a), k).total_cmp(&key(&rect_of(b), k)));
-}
-
-/// Prefix and suffix bounding boxes: `pre[i]` covers entries `0..=i`, `suf[i]` covers `i..`.
-fn sweep<E>(entries: &[E], rect_of: &impl Fn(&E) -> Rect, pre: &mut Vec<Rect>, suf: &mut Vec<Rect>) {
-    let n = entries.len();
+/// Prefix and suffix bounding boxes of `rects` taken in `order`: `pre[i]` covers positions
+/// `0..=i`, `suf[i]` covers `i..`.
+fn sweep(rects: &[Rect], order: &[u16], pre: &mut Vec<Rect>, suf: &mut Vec<Rect>) {
+    let n = order.len();
     pre.clear();
     suf.clear();
     suf.resize(n, Rect::EMPTY);
     let mut acc = Rect::EMPTY;
-    for e in entries {
-        acc = acc.union(&rect_of(e));
+    for &i in order {
+        acc = acc.union(&rects[i as usize]);
         pre.push(acc);
     }
     acc = Rect::EMPTY;
-    for i in (0..n).rev() {
-        acc = acc.union(&rect_of(&entries[i]));
-        suf[i] = acc;
+    for p in (0..n).rev() {
+        acc = acc.union(&rects[order[p] as usize]);
+        suf[p] = acc;
     }
 }
 
 /// Splits an overfull node in place. `entries` keeps the first group; the second is returned.
 /// Both groups hold at least `min` entries.
+///
+/// The four sort orders (by each bound) are computed once on an index array and reused by both
+/// phases, and entries are moved only once, at the end.
 pub(crate) fn split<E>(entries: &mut Vec<E>, rect_of: impl Fn(&E) -> Rect, min: usize) -> Vec<E> {
     let n = entries.len();
     debug_assert!(n >= 2 * min, "cannot split {n} entries with min {min}");
+    debug_assert!(n <= usize::from(u16::MAX), "too many entries to split: {n}");
+    let rects: Vec<Rect> = entries.iter().map(&rect_of).collect();
+    let orders: [Vec<u16>; 4] = [Key::MinX, Key::MaxX, Key::MinY, Key::MaxY].map(|k| {
+        let mut o: Vec<u16> = (0..n as u16).collect();
+        o.sort_unstable_by(|&a, &b| key(&rects[a as usize], k).total_cmp(&key(&rects[b as usize], k)));
+        o
+    });
     let mut pre = Vec::with_capacity(n);
     let mut suf = Vec::with_capacity(n);
 
     // 1. Choose the split axis by the sum of margins over every distribution of both sorts.
-    let mut best_axis = [Key::MinX, Key::MaxX];
+    let mut best_axis = 0;
     let mut best_margin = f64::INFINITY;
-    for keys in [[Key::MinX, Key::MaxX], [Key::MinY, Key::MaxY]] {
+    for axis in 0..2 {
         let mut margin = 0.0;
-        for k in keys {
-            sort_by_key(entries, &rect_of, k);
-            sweep(entries, &rect_of, &mut pre, &mut suf);
+        for order in &orders[2 * axis..2 * axis + 2] {
+            sweep(&rects, order, &mut pre, &mut suf);
             for split_at in min..=n - min {
                 margin += pre[split_at - 1].margin() + suf[split_at].margin();
             }
         }
         if margin < best_margin {
             best_margin = margin;
-            best_axis = keys;
+            best_axis = axis;
         }
     }
 
     // 2. On that axis choose the distribution with minimum overlap, then minimum area.
-    let mut best = (f64::INFINITY, f64::INFINITY, best_axis[0], min);
-    for k in best_axis {
-        sort_by_key(entries, &rect_of, k);
-        sweep(entries, &rect_of, &mut pre, &mut suf);
+    let mut best = (f64::INFINITY, f64::INFINITY, 2 * best_axis, min);
+    for (o, order) in orders.iter().enumerate().skip(2 * best_axis).take(2) {
+        sweep(&rects, order, &mut pre, &mut suf);
         for split_at in min..=n - min {
             let (a, b) = (&pre[split_at - 1], &suf[split_at]);
             let overlap = a.overlap_area(b);
             let area = a.area() + b.area();
             if overlap < best.0 || (overlap == best.0 && area < best.1) {
-                best = (overlap, area, k, split_at);
+                best = (overlap, area, o, split_at);
             }
         }
     }
 
-    sort_by_key(entries, &rect_of, best.2);
-    let mut second = Vec::with_capacity(n);
-    second.extend(entries.drain(best.3..));
+    // 3. Move the entries into the chosen order and cut.
+    let mut slots: Vec<Option<E>> = entries.drain(..).map(Some).collect();
+    let mut second = Vec::with_capacity(n - best.3);
+    for (p, &i) in orders[best.2].iter().enumerate() {
+        if let Some(e) = slots[i as usize].take() {
+            if p < best.3 { entries.push(e) } else { second.push(e) }
+        }
+    }
     second
 }
 
